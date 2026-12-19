@@ -552,30 +552,29 @@ TODO.md
 
 ## FreeRDP-scale validation
 
-Measured on a shallow clone of FreeRDP (1,901 `.c`/`.h` files, 16,442
-functions, 2,356 types, 45,433 call edges — 5,532 synthetic function-pointer
-edges):
+Measured on a shallow clone of FreeRDP (1,901 `.c`/`.h` files; with
+auto-generated compile commands and clang AST parsing: **16,807 functions,
+2,595 types, 53,505 call edges — 7,100 synthetic function-pointer edges**):
 
-- **Graph indexing**: lexical fallback path measured ~42 s in `auto` mode on
-  this machine (1,901 files, 1,901 generated compile-command entries + 14
-  rendered header stubs). Before auto compile-command synthesis only 1/1,901
-  files got a clang AST; with it, a 64-file FreeRDP sample parsed **53/64
-  (83%)** via libclang. Attempting clang ASTs for most files trades longer
-  indexing time for compiler-accurate functions/types/calls; set
-  `graph.auto_compile_commands: false` or `graph.parser: lexical` for the fast
-  lexical path. `graph.jobs` controls parallel workers (default up to 8).
-- **Recon**: ~0.7 s for 1,849 entries / 1,849 compact ranked slices across 1,485
-  components (previously per-entry BFS was minutes at this scale; now SCC
-  condensation + bitset reachability). Slice function/file lists are hydrated
-  on demand only for selected slices (~0.4 s for 10 large slices).
-- **Analysis**: ~9.6 s for one full top slice (4,443 functions, 446 files),
-  producing 1,956 candidate findings / 263 clusters; interprocedural taint uses
-  a pre-parsed worklist dataflow instead of repeated whole-slice passes.
-- **Full pipeline** (`--auto`, 2 top slices, agent disabled, no PoC commands):
-  completed in **~65 s** total — 3,816 findings → 264 clusters (117 real,
-  144 latent, 3 noise), 117 planned PoC skeletons, 0 chains. The run exercised
-  every stage end-to-end on FreeRDP without errors.
-- **Memory**: ~200 MB RSS during indexing/recon on the full tree.
+- **Graph indexing**: **~81 s** with auto-generated compile commands + libclang
+  in a process pool (`graph.jobs=8`): 1,901 generated compile entries, 14
+  rendered CMake header stubs, **1,453/1,901 files (76%) parsed with clang
+  AST**, 448 lexical fallback, 779 preprocessor-hidden functions and 165 types
+  merged from the lexical pass. Before auto compile-command synthesis only
+  1/1,901 files got a clang AST. The lexical fast path (`parser: lexical` or
+  `auto_compile_commands: false`) remains ~42 s.
+- **Recon**: ~1.0 s for 1,902 entries / 1,902 compact ranked slices across
+  1,485 components (SCC condensation + bitset reachability; slices hydrated on
+  demand for selected slices).
+- **Analysis**: ~19 s for 2 top slices (interprocedural taint uses a pre-parsed
+  worklist dataflow).
+- **Full pipeline** (`--auto --no-agent --max-slices 2`): completed in **~109 s**
+  total — 3,808 findings → 263 clusters (115 real, 146 latent, 2 noise),
+  115 synthesized planned PoC harnesses (compile failures recorded for
+  multi-file FreeRDP targets without configured build flags), 0 chains. The run
+  exercised every stage end-to-end on FreeRDP without errors.
+- **Memory**: parent process stayed modest; clang AST workers add per-process
+  memory during parsing (bounded by `graph.jobs`).
 
 ## Known limitations / next steps
 

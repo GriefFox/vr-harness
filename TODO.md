@@ -163,8 +163,12 @@ graph -> recon -> slicing -> analysis -> triage -> poc -> chain -> exploit
       headers by unique suffix with retry, supports fast libclang + CLI
       backends, merges lexical-only functions/types from preprocessor-guarded
       regions, exposes `graph compile-commands` + stats metadata. On FreeRDP:
-      1,901 generated entries + 14 header stubs; a 64-file sample parsed
-      53/64 (83%) via clang AST vs 1/1,901 before.
+      1,901 generated entries + 14 header stubs; full re-index now parses
+      1,453/1,901 files (76%) via clang AST (vs 1/1,901 before) in ~81 s using
+      a libclang process pool, with 779 functions + 165 types merged from the
+      lexical pass and 448 files on lexical fallback. Full 2-slice pipeline
+      completes in ~109 s (3,808 findings → 263 clusters: 115 real, 146 latent,
+      2 noise; 115 synthesized PoCs).
 - [x] Automatic PoC harness synthesis per cluster: synthesizes a callable C
       harness (includes target source with renamed `main`, typed argument/struct
       construction, pointer allocation, cluster-field initialization, candidate
