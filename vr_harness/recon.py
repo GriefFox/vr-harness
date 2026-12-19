@@ -7,18 +7,60 @@ from typing import Any
 from .graph import GraphDB
 
 ENTRY_NAME_RE = re.compile(
-    r"(?i)(^main$|_recv$|^recv_|^handle_|_handle$|^parse_|_parse$|^read_|_read$|"
-    r"^dispatch|^process_|^on_|^input|^request|^packet|^pdu|^server_|^client_)"
+    r"(?i)(^main$|^accept$|^listen$|^connect$|^recv_|_recv$|_recv$|^handle_|_handle$|"
+    r"^on_|_callback$|^callback_|^cb_|^parse_|_parse$|^read_|_read$|^write_|_write$|"
+    r"^dispatch|^process_|^request|^response|^packet|^pdu|^frame|^message|^rpc|"
+    r"^http|^tls|^ssl|^x509|^cert|^redirect|^rdp|^clipboard|^audio|^drdynvc|^nla|"
+    r"^nego|^channel|^session|^client|^server|^socket|^urb|^command|^cmd|^ioctl|"
+    r"^input|^event|^worker|^thread)"
+)
+ENTRY_KIND_RULES = [
+    ("process_entry", re.compile(r"(?i)^main$")),
+    ("api_export", re.compile(r"(?i)(_export$|^export_|public_api)")),
+    (
+        "network_handler",
+        re.compile(
+            r"(?i)(recv|accept|listen|connect|socket|packet|pdu|frame|message|rpc|http|"
+            r"tls|ssl|x509|cert|redirect|rdp|clipboard|audio|drdynvc|nla|nego|channel|"
+            r"session|urb|proto|transport|network|net_)"
+        ),
+    ),
+    ("callback_handler", re.compile(r"(?i)(^on_|_cb$|^cb_|callback|_handler$)")),
+    ("request_handler", re.compile(r"(?i)(request|response|dispatch|process_|parse_|handle_)")),
+]
+EXPORT_SYM_RE = re.compile(
+    r"(__declspec\s*\(\s*dllexport\s*\)|__attribute__\s*\(\(\s*visibility\s*\(\s*\"default\"\s*\)\s*\)\)|"
+    r"\b(?:VKAPI|WINAPI|APIENTRY|DLLEXPORT|PUBLIC_API|LIB_API|[A-Z_]*EXPORT[A-Z_]*)\b)",
+    re.IGNORECASE,
+)
+PROTOCOL_HINT_RE = re.compile(
+    r"(?i)(rdp|freerdp|cliprdr|clipboard|rdpsnd|drdynvc|nla|nego|tls|ssl|x509|cert|"
+    r"http|rpc|tcp|udp|socket|channel|transport|protocol|pdu|packet|urb|audio|"
+    r"redirect|kerberos|ntlm|gss|asn1|ber|der)"
+)
+NETWORK_CALL_RE = re.compile(
+    r"(?i)^(recv\w*|send\w*|socket|accept\w*|listen|connect|bind|getaddrinfo|"
+    r"SSL_\w+|TLS_\w+|BIO_\w+|ntoh\w*|hton\w*|inet_\w+|poll|select|epoll_\w+|"
+    r"Stream_Read\w*|Stream_Write\w*|transport_\w+|http_\w+|rdp_\w+|freerdp_\w+)$"
 )
 SIGNAL_CALL_RE = re.compile(
     r"^(memcpy|memmove|strcpy|strcat|sprintf|snprintf|gets|scanf|sscanf|malloc|calloc|"
-    r"realloc|system|popen|exec\w*|Stream_Write|stream_write)$"
+    r"realloc|system|popen|exec\w*|Stream_Write|stream_write|copy|copy_n)$"
 )
 
 
 class Recon:
-    def __init__(self, graph: GraphDB):
+    def __init__(
+        self,
+        graph: GraphDB,
+        config: dict[str, Any] | None = None,
+        options: dict[str, Any] | None = None,
+    ):
         self.graph = graph
+        self.config = config or {}
+        self.options = options or {}
+        recon_cfg = self.config.get("recon", {}) if isinstance(self.config, dict) else {}
+        self.recon_cfg = recon_cfg if isinstance(recon_cfg, dict) else {}
         # Recon only needs metadata, not every function body.
         self.functions = graph.function_summaries()
         self.by_id = {f["id"]: f for f in self.functions}
@@ -185,14 +227,64 @@ class Recon:
         return slice_obj
 
     # ------------------------------------------------------------- entries
+    def _entry_kind(self, fn: dict[str, Any], incoming: list[dict[str, Any]]) -> str:
+        combined = " ".join(
+            str(x or "")
+            for x in (fn.get("header"), fn.get("signature"), fn.get("qualname"), fn.get("name"))
+        )
+        if EXPORT_SYM_RE.search(combined):
+            return "api_export"
+        for kind, rx in ENTRY_KIND_RULES:
+            if rx.search(str(fn.get("name") or "")) or rx.search(str(fn.get("qualname") or "")):
+                return kind
+        if not fn.get("is_static") and not incoming:
+            return "external_entry"
+        return "handler_candidate"
+
+    def _caller_context(self, fn_id: int, limit: int = 8) -> list[dict[str, Any]]:
+        callers = []
+        seen: set[int] = set()
+        for edge in self.incoming.get(fn_id, []):
+            cid = edge["caller_id"]
+            if cid == fn_id or cid in seen:
+                continue
+            seen.add(cid)
+            caller = self.by_id.get(cid)
+            if not caller:
+                continue
+            callers.append(
+                {
+                    "id": cid,
+                    "name": caller["name"],
+                    "qualname": caller.get("qualname") or caller["name"],
+                    "file": caller["file"],
+                    "line": edge.get("line"),
+                    "kind": edge.get("kind"),
+                    "via": edge.get("via"),
+                }
+            )
+            if len(callers) >= limit:
+                break
+        return callers
+
     def entry_functions(self) -> list[dict[str, Any]]:
         entries = []
         for fn in self.functions:
             incoming = [
                 e for e in self.incoming.get(fn["id"], []) if e["caller_id"] != fn["id"]
             ]
-            is_entry = (not fn["is_static"] and not incoming) or bool(
-                ENTRY_NAME_RE.search(fn["name"]) and not fn["is_static"]
+            combined = " ".join(
+                str(x or "")
+                for x in (fn.get("header"), fn.get("signature"), fn.get("qualname"), fn.get("name"))
+            )
+            exported = bool(EXPORT_SYM_RE.search(combined))
+            name_hit = bool(
+                ENTRY_NAME_RE.search(fn["name"]) or ENTRY_NAME_RE.search(fn.get("qualname") or "")
+            )
+            is_entry = (
+                (not fn["is_static"] and not incoming)
+                or (name_hit and not fn["is_static"])
+                or exported
             )
             if is_entry:
                 entries.append(fn)
@@ -210,9 +302,82 @@ class Recon:
             entries = [self.functions[0]]
         return entries
 
+    def _apply_researcher_weights(
+        self, slices: list[dict[str, Any]], components: dict[str, dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        source: dict[str, Any] = {}
+        for key in ("slice_weights", "entry_weights", "weights", "feedback"):
+            val = self.recon_cfg.get(key)
+            if isinstance(val, dict):
+                source.update(val)
+        options = self.options if isinstance(self.options, dict) else {}
+        for key in ("weights", "slice_weights", "recon_weights"):
+            val = options.get(key)
+            if isinstance(val, dict):
+                source.update(val)
+        comp_weights = self.recon_cfg.get("component_weights")
+        if isinstance(comp_weights, dict):
+            for comp, w in comp_weights.items():
+                source.setdefault(f"component:{comp}", w)
+        if not source:
+            return slices
+        for s in slices:
+            weight = 1.0
+            feedback = None
+            candidates = [
+                s["id"],
+                s["entry"],
+                s.get("entry_qualname"),
+                str(s.get("entry_file") or ""),
+                f"component:{s.get('component')}",
+            ]
+            for key in candidates:
+                if key and key in source:
+                    raw = source[key]
+                    if isinstance(raw, dict):
+                        raw = raw.get("weight", raw.get("score", 1.0))
+                        feedback = str(source[key].get("note") or source[key].get("reason") or "")
+                    try:
+                        weight = float(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    break
+            if weight != 1.0:
+                weight = max(0.0, min(weight, 100.0))
+                s["base_score"] = s["score"]
+                s["researcher_weight"] = weight
+                s["score"] = round(s["score"] * weight, 3)
+                if feedback:
+                    s["researcher_feedback"] = feedback
+        return slices
+
     def build(self) -> dict[str, Any]:
         entries = self.entry_functions()
         entry_ids = {f["id"] for f in entries}
+        entry_kind_by_id = {
+            f["id"]: self._entry_kind(f, [e for e in self.incoming.get(f["id"], []) if e["caller_id"] != f["id"]])
+            for f in entries
+        }
+        exported_ids = {fid for fid, kind in entry_kind_by_id.items() if kind == "api_export"}
+
+        # Network/protocol-input function masks for reachability hints.
+        network_masks: dict[int, int] = {}
+        for r in self.calls_rows:
+            if r["callee"] and NETWORK_CALL_RE.search(str(r["callee"])):
+                fid = r["function_id"]
+                idx = self._index_of.get(fid)
+                if idx is not None:
+                    network_masks[fid] = network_masks.get(fid, 0) | (1 << idx)
+        protocol_hint_by_func: dict[int, set[str]] = {}
+        for fn in self.functions:
+            hints = {
+                m.group(0).lower()
+                for m in PROTOCOL_HINT_RE.finditer(
+                    f"{fn.get('name', '')} {fn.get('qualname', '')} {fn.get('file', '')}"
+                )
+            }
+            if hints:
+                protocol_hint_by_func[fn["id"]] = hints
 
         signal_counts: dict[int, int] = {}
         for r in self.calls_rows:
@@ -330,6 +495,25 @@ class Recon:
 
         # Compact ranked slice list; detailed function/file lists are hydrated
         # on demand in the slicing stage (keeps recon cheap on large trees).
+        hint_masks: dict[str, int] = {}
+        for fid, hints in protocol_hint_by_func.items():
+            idx = self._index_of.get(fid)
+            if idx is None:
+                continue
+            for hint in hints:
+                hint_masks[hint] = hint_masks.get(hint, 0) | (1 << idx)
+        # Network call signal masks weighted by call count (reachability hint).
+        net_call_counts: dict[int, int] = {}
+        for r in self.calls_rows:
+            if r["callee"] and NETWORK_CALL_RE.search(str(r["callee"])):
+                fid = r["function_id"]
+                net_call_counts[fid] = net_call_counts.get(fid, 0) + 1
+        net_signal_masks: dict[int, int] = {}
+        for fid, count in net_call_counts.items():
+            idx = self._index_of.get(fid)
+            if idx is not None:
+                net_signal_masks[count] = net_signal_masks.get(count, 0) | (1 << idx)
+
         slice_candidates = []
         for fn in entries:
             bits = entry_bits.get(fn["id"], 0)
@@ -337,30 +521,75 @@ class Recon:
             signal_calls = 0
             for weight, mask in signal_masks.items():
                 signal_calls += weight * (bits & mask).bit_count()
+            network_signals = 0
+            for weight, mask in net_signal_masks.items():
+                network_signals += weight * (bits & mask).bit_count()
+            network_functions = sum(1 for m in network_masks.values() if bits & m)
+            protocol_hints = sorted(
+                hint for hint, mask in hint_masks.items() if bits & mask
+            )
+            entry_hints = {
+                m.group(0).lower()
+                for m in PROTOCOL_HINT_RE.finditer(
+                    f"{fn.get('name', '')} {fn.get('qualname', '')} {fn.get('file', '')}"
+                )
+            }
+            for hint in entry_hints:
+                if hint not in protocol_hints:
+                    protocol_hints.append(hint)
+            callers = self._caller_context(fn["id"])
+            kind = entry_kind_by_id.get(fn["id"], "external_entry")
+            name_hit = bool(ENTRY_NAME_RE.search(fn["name"]) or ENTRY_NAME_RE.search(fn.get("qualname") or ""))
             score = (
                 function_count
                 + 5 * signal_calls
-                + (20 if ENTRY_NAME_RE.search(fn["name"]) else 0)
+                + 3 * network_signals
+                + (20 if name_hit else 0)
+                + (10 if kind == "api_export" else 0)
+                + (8 if kind == "network_handler" else 0)
             )
             slice_candidates.append(
                 {
                     "entry": fn["name"],
+                    "entry_qualname": fn.get("qualname") or fn["name"],
                     "entry_id": fn["id"],
                     "entry_file": fn["file"],
                     "entry_line": fn["start_line"],
+                    "entry_kind": kind,
+                    "is_exported": fn["id"] in exported_ids,
+                    "caller_count": len([e for e in self.incoming.get(fn["id"], []) if e["caller_id"] != fn["id"]]),
+                    "callers": callers,
                     "component": fn["component"],
                     "function_count": function_count,
                     "signal_calls": signal_calls,
+                    "network_signals": network_signals,
+                    "network_functions": network_functions,
+                    "network_input_hint": bool(network_signals or network_functions or entry_hints),
+                    "protocol_hints": sorted(set(protocol_hints)),
+                    "attacker_reachable": kind in (
+                        "api_export",
+                        "network_handler",
+                        "request_handler",
+                        "process_entry",
+                        "callback_handler",
+                    ),
                     "score": score,
                     "hypothesis": "",
                 }
             )
         slice_candidates.sort(key=lambda s: (-s["score"], s["entry"], s["entry_file"]))
+        # Provisional ids allow researcher weights to target s-XXX as well as
+        # entry/qualname/file/component names; re-rank after applying weights.
+        for idx, s in enumerate(slice_candidates, start=1):
+            s["id"] = f"s-{idx:03d}"
+            s["rank"] = idx
+        slice_candidates = self._apply_researcher_weights(slice_candidates, components)
+        slice_candidates.sort(key=lambda s: (-s["score"], s["entry"], s["entry_file"]))
         slices = []
         for idx, s in enumerate(slice_candidates, start=1):
-            s2 = {"id": f"s-{idx:03d}", "rank": idx}
-            s2.update(s)
-            slices.append(s2)
+            s["id"] = f"s-{idx:03d}"
+            s["rank"] = idx
+            slices.append(s)
 
         stats = self.graph.stats()
         threat_model = {
@@ -374,15 +603,50 @@ class Recon:
                 {
                     "id": f["id"],
                     "name": f["name"],
+                    "qualname": f.get("qualname") or f["name"],
                     "file": f["file"],
                     "line": f["start_line"],
                     "component": f["component"],
                     "signature": f["signature"],
+                    "kind": entry_kind_by_id.get(f["id"], "external_entry"),
+                    "is_exported": f["id"] in exported_ids,
+                    "caller_count": len(
+                        [e for e in self.incoming.get(f["id"], []) if e["caller_id"] != f["id"]]
+                    ),
+                    "callers": self._caller_context(f["id"]),
                 }
                 for f in entries
             ],
+            "exported_functions": sorted(
+                {
+                    str(self.by_id[fid].get("qualname") or self.by_id[fid]["name"])
+                    for fid in exported_ids
+                    if fid in self.by_id
+                }
+            ),
+            "attack_surface": {
+                "entry_count": len(entries),
+                "exported_count": len(exported_ids),
+                "network_entry_count": sum(
+                    1 for s in slices if s.get("network_input_hint")
+                ),
+                "protocol_hints": sorted(
+                    {hint for s in slices for hint in (s.get("protocol_hints") or [])}
+                ),
+                "callers": {
+                    str(s["entry_qualname"]): s.get("callers") or []
+                    for s in slices[:50]
+                    if s.get("callers")
+                },
+            },
             "trust_boundaries": [
-                {"function": f["name"], "file": f["file"], "line": f["start_line"]}
+                {
+                    "function": f["name"],
+                    "qualname": f.get("qualname") or f["name"],
+                    "file": f["file"],
+                    "line": f["start_line"],
+                    "kind": entry_kind_by_id.get(f["id"], "external_entry"),
+                }
                 for f in entries
             ],
             "components": [
@@ -402,7 +666,8 @@ class Recon:
                 )
             ],
             "notes": [
-                "Entry points are non-static functions with no in-tree callers or names suggesting external input handlers.",
+                "Entry points combine non-static root/exported symbols, protocol/network handler names, and API export annotations.",
+                "Network-input hints, protocol hints and caller context are ranking heuristics, not verdicts; researcher weights may override.",
                 "Exposure score is a ranking heuristic, not a verdict; researcher may enter at any slice.",
             ],
         }
@@ -416,10 +681,17 @@ class Recon:
                 {
                     "id": f["id"],
                     "name": f["name"],
+                    "qualname": f.get("qualname") or f["name"],
                     "file": f["file"],
                     "line": f["start_line"],
                     "component": f["component"],
                     "signature": f["signature"],
+                    "kind": entry_kind_by_id.get(f["id"], "external_entry"),
+                    "is_exported": f["id"] in exported_ids,
+                    "caller_count": len(
+                        [e for e in self.incoming.get(f["id"], []) if e["caller_id"] != f["id"]]
+                    ),
+                    "callers": self._caller_context(f["id"]),
                 }
                 for f in entries
             ],
@@ -429,5 +701,9 @@ class Recon:
         }
 
 
-def run_recon(graph: GraphDB) -> dict[str, Any]:
-    return Recon(graph).build()
+def run_recon(
+    graph: GraphDB,
+    config: dict[str, Any] | None = None,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return Recon(graph, config=config, options=options).build()

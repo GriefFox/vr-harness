@@ -9,6 +9,75 @@
     "theme": "workbench",
     "layout": "auto"
   },
+  "chat": {
+    "allow_outside_workspace": false,
+    "workspace_roots": [],
+    "show_reasoning": false,
+    "persist": true,
+    "max_tool_output_chars": 16000,
+    "max_shell_timeout": 300,
+    "web": {
+      "enabled": false,
+      "allow_private": false,
+      "allowed_domains": [],
+      "search_url": "https://html.duckduckgo.com/html/?q={query}",
+      "timeout": 15
+    }
+  },
+  "resilience": {
+    "max_retries": 2,
+    "backoff_seconds": 0.5,
+    "max_backoff_seconds": 8.0,
+    "max_retry_after": 30.0,
+    "retry_statuses": [
+      408,
+      425,
+      429,
+      500,
+      502,
+      503,
+      504
+    ],
+    "respect_retry_after": true
+  },
+  "fallbacks": [],
+  "pricing": {},
+  "model_capabilities": {},
+  "model_cache": {
+    "ttl_seconds": 3600
+  },
+  "credentials": {
+    "backend": "file"
+  },
+  "subagents": {
+    "max_rounds": 4,
+    "max_tool_calls": 8,
+    "token_budget": 6000,
+    "max_workers": 3
+  },
+  "mcp": {
+    "enabled": false,
+    "servers": {}
+  },
+  "plugins": [],
+  "sandbox": {
+    "enabled": false,
+    "backend": "auto",
+    "network": false,
+    "timeout": 60,
+    "memory_mb": null,
+    "cpus": null,
+    "cpu_seconds": null,
+    "pids_limit": null,
+    "nofile": null,
+    "write_paths": [],
+    "read_only_paths": [],
+    "require_approved_profile": false,
+    "approved_profiles": [],
+    "profile_key_env": "VR_HARNESS_SANDBOX_KEY",
+    "allow_cwd_write": true,
+    "allow_target_write": true
+  },
   "graph": {
     "parser": "auto",
     "compile_commands": null,
@@ -18,13 +87,49 @@
     "clang_backend": "auto",
     "clang_args": [],
     "clang_timeout": 60,
-    "jobs": 0
+    "jobs": 0,
+    "cache_parsed": true,
+    "cache_compile_commands": true,
+    "changed_only": false,
+    "git_base": null
+  },
+  "recon": {
+    "weights": {},
+    "component_weights": {},
+    "entry_weights": {}
   },
   "agent": {
     "enabled": true,
     "timeout": 60,
     "max_tokens": 1500,
-    "temperature": 0.2
+    "temperature": 0.2,
+    "tool_loops": true,
+    "poc_tool_loops": true,
+    "exploit_tool_loops": true,
+    "max_tool_rounds": 5,
+    "budget_seconds": 120,
+    "chain_tool_loops": true,
+    "max_tool_calls": 12,
+    "token_budget": 0,
+    "max_output_chars": 12000,
+    "allowed_tools": null,
+    "target_actions_require_approval": true,
+    "auto_approve_target_actions": false,
+    "approved_target_actions": []
+  },
+  "server": {
+    "auth_token": null,
+    "auth_env": "VR_HARNESS_API_TOKEN",
+    "csrf_token": null,
+    "cors_origins": [],
+    "run_timeout": 0,
+    "job_workers": 2,
+    "chat_stream": false
+  },
+  "retention": {
+    "max_runs": 0,
+    "max_age_days": 0,
+    "keep_poc_binaries": false
   },
   "analysis": {
     "max_slices": 50,
@@ -35,9 +140,23 @@
         "id": "example-rule",
         "title": "example pattern",
         "cwe": "CWE-120",
-        "patterns": ["memcpy\\s*\\("]
+        "patterns": [
+          "memcpy\\s*\\("
+        ]
       }
     ],
+    "packs": [
+      "memory-safety",
+      "injection",
+      "crypto-secrets",
+      "path-traversal",
+      "tls-network",
+      "cpp"
+    ],
+    "knowledge_packs": [],
+    "load_saved_vocab": true,
+    "persist_agent_vocab": true,
+    "save_vocab_in_target": false,
     "target_vocab": {
       "sources": [],
       "sinks": [],
@@ -48,23 +167,109 @@
     "commands": {},
     "default_command": null,
     "auto_harness": true,
+    "use_compile_commands": true,
+    "harness_compile_flags": [],
+    "build_command": null,
     "harness_length": 4096,
-    "harness_variants": [0, 1, 2],
-    "cflags": ["-g", "-O0", "-fsanitize=address", "-fno-omit-frame-pointer"],
+    "harness_variants": [
+      0,
+      1,
+      2
+    ],
+    "cflags": [
+      "-g",
+      "-O0",
+      "-fsanitize=address",
+      "-fno-omit-frame-pointer"
+    ],
+    "sanitizer": null,
+    "sanitizer_matrix": [],
+    "asan_preset": null,
+    "asan_options": {},
+    "ubsan_options": {},
+    "msan_options": {},
+    "tsan_options": {},
+    "env": {},
     "compile_timeout": 30,
     "timeout": 60,
-    "success_regex": "AddressSanitizer|heap-buffer-overflow|stack-buffer-overflow"
+    "success_regex": "AddressSanitizer|heap-buffer-overflow|stack-buffer-overflow",
+    "build_system": null,
+    "stub_headers": {},
+    "stub_declarations": {},
+    "mock_includes": [],
+    "auto_stub_headers": false,
+    "auto_stub_limit": 40,
+    "shims": [],
+    "syscall_shim": null,
+    "lifecycle": {
+      "timeouts": [],
+      "minimize_seconds": 4
+    }
+  },
+  "fuzz": {
+    "enabled": false,
+    "engine": "auto",
+    "max_seconds": 10,
+    "max_len": 4096,
+    "max_entries": 4,
+    "max_crashes": 8,
+    "minimize": true,
+    "minimize_seconds": 5,
+    "campaign_timeout": 35,
+    "seeds": [],
+    "cflags": [],
+    "include_dirs": [],
+    "stub_dir": null,
+    "afl_asan": true
+  },
+  "chain": {
+    "verify": true,
+    "verify_timeout": 60,
+    "verify_command": null
+  },
+  "lab": {
+    "backend": "local",
+    "workdir": ".",
+    "timeout": 120,
+    "host": null,
+    "user": null,
+    "port": null,
+    "key": null,
+    "container": null,
+    "image": null,
+    "network": null,
+    "setup_command": null,
+    "build_command": null,
+    "deploy_command": null,
+    "snapshot_command": null,
+    "restore_command": null,
+    "teardown_command": null,
+    "peer": null
   },
   "exploit": {
+    "analyze_traces": true,
+    "payload_steps": true,
+    "aslr_probe": {
+      "enabled": false,
+      "samples": 3,
+      "command": null
+    },
     "lab": {
       "enabled": true,
+      "adapter": false,
+      "scaffold_peer": null,
       "setup_command": null,
       "compose_command": null,
       "exec_command": null,
       "timeout": 60
-    }
+    },
+    "verify_phases": true,
+    "verify_command": null,
+    "experiments": []
   },
   "oauth": {
-    "providers": {}
+    "providers": {},
+    "refresh_without_expiry": false,
+    "refresh_interval_seconds": 300
   }
 }

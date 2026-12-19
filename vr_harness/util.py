@@ -5,7 +5,7 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 
 def now_iso() -> str:
@@ -60,7 +60,48 @@ def deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
+SECRET_PATTERNS = [
+    re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)([A-Za-z0-9._~+/=-]{8,})"),
+    re.compile(r"(?i)(x-api-key\s*[:=]\s*)([A-Za-z0-9._~+/=-]{8,})"),
+    re.compile(r"\b(sk-[A-Za-z0-9_-]{8,})\b"),
+    re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{12,})\b"),
+    re.compile(r"\b(AKIA[0-9A-Z]{16})\b"),
+]
+
+
+def redact_secrets(text: str, secrets: Iterable[str | None] | None = None) -> str:
+    """Redact known secrets plus common token shapes from text."""
+    out = str(text)
+    for secret in secrets or []:
+        if secret and len(str(secret)) >= 4:
+            out = out.replace(str(secret), "[REDACTED]")
+    for pat in SECRET_PATTERNS:
+        if pat.groups >= 2:
+            out = pat.sub(lambda m: m.group(1) + "[REDACTED]", out)
+        else:
+            out = pat.sub("[REDACTED]", out)
+    return out
+
+
 def redact(text: str, secret: str | None) -> str:
-    if secret and secret in text:
-        return text.replace(secret, "[REDACTED]")
-    return text
+    if secret and str(secret) in text:
+        text = text.replace(str(secret), "[REDACTED]")
+    return redact_secrets(text, [secret]) if secret else redact_secrets(text)
+
+
+def redact_obj(value: Any, secrets: Iterable[str | None] | None = None) -> Any:
+    if isinstance(value, str):
+        return redact_secrets(value, secrets)
+    if isinstance(value, list):
+        return [redact_obj(v, secrets) for v in value]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if str(k).lower() in ("secret", "api_key", "refresh_token", "id_token", "authorization"):
+                out[k] = "[REDACTED]" if v else v
+            elif str(k).lower() in ("password", "passphrase"):
+                out[k] = "[REDACTED]" if v else v
+            else:
+                out[k] = redact_obj(v, secrets)
+        return out
+    return value

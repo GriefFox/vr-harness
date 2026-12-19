@@ -4,24 +4,72 @@ import copy
 import json
 import re
 import secrets
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from . import STAGES
 from .agent import Agent
 from .analysis import analyze_slice, build_vocab, merge_vocab, normalize_vocab
-from .chain import build_chains
-from .exploit import add_intervention, build_exploit, update_gate
+from .chain import build_chains, verify_chain, verify_chains
+from .analysis.vocab import save_target_vocab
+from .exploit import _run_lab_command, add_intervention, build_exploit, update_gate
+from .fuzz import ingest_fuzz_crashes, run_fuzz_campaign
+from .gitdiff import changed_functions_from_graph, git_changed_context
 from .graph import GraphDB
-from .poc import run_poc
+from .poc import (
+    minimize_poc_reproducer,
+    rerun_poc_validation,
+    run_poc,
+    run_poc_matrix,
+    store_cluster_seed,
+)
 from .recon import Recon, run_recon
 from .store import Store
+from .trace import analyze_trace
 from .triage import VALID_CLASSIFICATIONS, apply_agent_review, triage_findings
 from .util import now_iso
 
 
 class PipelineError(RuntimeError):
     pass
+
+
+class PipelineCancelled(PipelineError):
+    pass
+
+
+def _tool_schema(
+    name: str,
+    description: str,
+    properties: dict[str, Any] | None = None,
+    required: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties or {},
+                "required": required or [],
+            },
+        },
+    }
+
+
+STAGE_ARTEFACT_KINDS: dict[str, tuple[str, ...]] = {
+    "graph": ("graph.stats", "changed"),
+    "recon": ("recon",),
+    "slicing": ("slices",),
+    "analysis": ("finding", "vocabulary"),
+    "triage": ("cluster", "triage.summary"),
+    "poc": ("poc",),
+    "chain": ("chain", "chain.summary"),
+    "exploit": ("exploit",),
+}
 
 
 def new_run_id() -> str:
@@ -33,7 +81,17 @@ def _sanitize_config(config: dict[str, Any]) -> dict[str, Any]:
     out = copy.deepcopy(config)
     if "api_key" in out:
         out["api_key"] = None
-    return out
+
+    def _stringify_paths(value: Any) -> Any:
+        if isinstance(value, Path):
+            return str(value)
+        if isinstance(value, dict):
+            return {k: _stringify_paths(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [_stringify_paths(v) for v in value]
+        return value
+
+    return _stringify_paths(out)
 
 
 def _stage_entry(name: str, status: str = "pending") -> dict[str, Any]:
@@ -65,9 +123,22 @@ AGENT_SYSTEM = (
 
 
 class Pipeline:
-    def __init__(self, store: Store, config: dict[str, Any]):
+    def __init__(
+        self,
+        store: Store,
+        config: dict[str, Any],
+        *,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+        cancel_events: dict[str, threading.Event] | None = None,
+        approval_handler: Any = None,
+    ):
         self.store = store
         self.config = config
+        self.cancel_event = cancel_event
+        self.deadline = deadline
+        self.cancel_events = cancel_events
+        self.approval_handler = approval_handler
 
     def _resolve_target_config(self, run: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
         return config or run.get("config") or self.config
@@ -83,8 +154,12 @@ class Pipeline:
         max_slices: int | None = None,
         findings: list[dict[str, Any]] | None = None,
         artefacts: list[dict[str, Any]] | None = None,
+        weights: dict[str, Any] | None = None,
+        changed_only: bool = False,
+        git_base: str | None = None,
         auto: bool = False,
         agent_enabled: bool | None = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         target_path = Path(target).expanduser().resolve()
         if not target_path.exists() or not target_path.is_dir():
@@ -95,7 +170,9 @@ class Pipeline:
         stages = []
         for i, name in enumerate(STAGES):
             stages.append(_stage_entry(name, "skipped" if i < from_idx else "pending"))
-        run_id = new_run_id()
+        run_id = str(run_id) if run_id else new_run_id()
+        if self.cancel_events is not None and self.cancel_event is not None:
+            self.cancel_events[run_id] = self.cancel_event
         stored_config = _sanitize_config(self.config)
         if agent_enabled is not None:
             stored_config.setdefault("agent", {})["enabled"] = bool(agent_enabled)
@@ -118,6 +195,12 @@ class Pipeline:
             options["slice_ids"] = slice_ids
         if max_slices is not None:
             options["max_slices"] = int(max_slices)
+        if weights:
+            options["weights"] = weights
+        if changed_only:
+            options["changed_only"] = True
+        if git_base:
+            options["git_base"] = git_base
         if options:
             self.store.put_artefact(
                 run_id, "system", "run.options", "options", options, emit_event=False
@@ -161,8 +244,227 @@ class Pipeline:
     def _checkpoints_enabled(self, run: dict[str, Any]) -> bool:
         return bool((run.get("config") or {}).get("checkpoints", True))
 
+    def _stop_reason(self) -> str | None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            return "cancelled"
+        if self.deadline is not None and time.time() > self.deadline:
+            return "timeout"
+        return None
+
+    def _check_stopped(self, run_id: str, stage_name: str | None = None) -> None:
+        reason = self._stop_reason()
+        if reason:
+            raise PipelineCancelled(
+                f"run {run_id} stopped ({reason})"
+                + (f" during stage {stage_name}" if stage_name else "")
+            )
+
+    def _finalize_stopped(
+        self, run: dict[str, Any], reason: str, stage_name: str | None = None
+    ) -> dict[str, Any]:
+        run_id = run["id"]
+        for item in run["stages"]:
+            if item["status"] in ("running", "awaiting_checkpoint"):
+                item["status"] = "cancelled" if reason == "cancelled" else "failed"
+                item["finished_at"] = item["finished_at"] or now_iso()
+                if reason == "timeout":
+                    item["error"] = item.get("error") or "run timeout exceeded"
+        run["status"] = "cancelled" if reason == "cancelled" else "failed"
+        run["current_stage"] = stage_name or run.get("current_stage")
+        self.store.save_run(run)
+        event_type = "run.cancelled" if reason == "cancelled" else "run.failed"
+        self.store.append_event(
+            run_id,
+            event_type,
+            {"stage": stage_name, "reason": reason, "status": run["status"]},
+        )
+        self.store.append_audit(
+            run_id,
+            stage_name or "pipeline",
+            f"run.{reason}",
+            {"run_id": run_id, "stage": stage_name, "reason": reason},
+        )
+        return self.store.get_run(run_id) or run
+
+    def cancel_run(self, run_id: str, reason: str = "cancelled by request") -> dict[str, Any]:
+        run = self.store.get_run(run_id)
+        if not run:
+            raise PipelineError(f"run not found: {run_id}")
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+        if run["status"] in ("completed", "cancelled"):
+            return run
+        result = self._finalize_stopped(run, "cancelled", run.get("current_stage"))
+        self.store.append_audit(run_id, "researcher", "run.cancel", {"reason": reason})
+        return result
+
+    def rerun_stage(
+        self,
+        run_id: str,
+        stage: str,
+        *,
+        auto: bool = True,
+        clear_downstream: bool = True,
+        keep_artefacts: bool = False,
+    ) -> dict[str, Any]:
+        run = self.store.get_run(run_id)
+        if not run:
+            raise PipelineError(f"run not found: {run_id}")
+        if stage not in STAGES:
+            raise PipelineError(
+                f"unknown stage: {stage} (expected one of {', '.join(STAGES)})"
+            )
+        idx = STAGES.index(stage)
+        for i, item in enumerate(run["stages"]):
+            if i < idx:
+                continue
+            if i == idx or clear_downstream:
+                item["status"] = "pending"
+                item["started_at"] = None
+                item["finished_at"] = None
+                item["summary"] = None
+                item["error"] = None
+        if clear_downstream:
+            for sname in STAGES[idx:]:
+                if keep_artefacts:
+                    break
+                for kind in STAGE_ARTEFACT_KINDS.get(sname, ()):
+                    for art in self.store.list_artefacts(run_id, kind=kind):
+                        if kind == "finding" and art["data"].get("source") == "researcher":
+                            continue
+                        self.store.delete_artefact(run_id, art["id"])
+        run["status"] = "running" if auto else "awaiting_checkpoint"
+        run["current_stage"] = stage
+        self.store.save_run(run)
+        self.store.append_event(
+            run_id, "stage.rerun", {"stage": stage, "clear_downstream": clear_downstream}
+        )
+        self.store.append_audit(
+            run_id,
+            "researcher",
+            "stage.rerun",
+            {"stage": stage, "auto": auto, "clear_downstream": clear_downstream},
+        )
+        return self._advance(run, auto=auto)
+
+    def rerun_poc(
+        self,
+        run_id: str,
+        *,
+        poc_id: str | None = None,
+        cluster_id: str | None = None,
+        compile_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        run = self.store.get_run(run_id)
+        if not run:
+            raise PipelineError(f"run not found: {run_id}")
+        config = run.get("config") or self.config
+        pocs = [a["data"] for a in self.store.list_artefacts(run_id, kind="poc")]
+        clusters = {a["id"]: a["data"] for a in self.store.list_artefacts(run_id, kind="cluster")}
+        findings = [a["data"] for a in self.store.list_artefacts(run_id, kind="finding")]
+        selected: list[dict[str, Any]] = []
+        if poc_id:
+            match = next((p for p in pocs if p.get("id") == poc_id), None)
+            if not match:
+                cluster_id = cluster_id or (poc_id[4:] if poc_id.startswith("poc-") else None)
+                if not cluster_id:
+                    raise PipelineError(f"poc not found: {poc_id}")
+            else:
+                selected.append(match)
+        if not selected:
+            target_cid = cluster_id
+            if not target_cid:
+                raise PipelineError("poc_id or cluster_id is required")
+            match = next((p for p in pocs if p.get("cluster_id") == target_cid), None)
+            if not match:
+                cluster = clusters.get(target_cid)
+                if not cluster:
+                    raise PipelineError(f"cluster not found: {target_cid}")
+                graph = None
+                graph_db = self._graph_db_path(run_id)
+                type_map = None
+                try:
+                    if graph_db.exists():
+                        graph = GraphDB(graph_db)
+                        type_map = {t["name"]: t for t in graph.list_types()}
+                        if compile_meta is None:
+                            compile_meta = (graph.stats().get("compile_commands") or None)
+                    poc = run_poc(
+                        cluster,
+                        findings,
+                        target_root=run["target"],
+                        config=config,
+                        run_dir=self.store.run_dir(run_id),
+                        run_id=run_id,
+                        graph=graph,
+                        type_map=type_map,
+                        compile_meta=compile_meta,
+                    )
+                finally:
+                    if graph is not None:
+                        graph.close()
+                self.store.put_artefact(run_id, "poc", "poc", poc["id"], poc)
+                self.store.append_audit(
+                    run_id,
+                    "poc",
+                    "poc.rerun",
+                    {"poc_id": poc["id"], "cluster_id": poc["cluster_id"], "status": poc["status"]},
+                )
+                return {"pocs": [poc], "count": 1}
+            selected.append(match)
+        graph = None
+        if compile_meta is None:
+            graph = GraphDB(self._graph_db_path(run_id)) if self._graph_db_path(run_id).exists() else None
+            if graph is not None:
+                compile_meta = graph.stats().get("compile_commands") or None
+        updated_list: list[dict[str, Any]] = []
+        try:
+            for poc in selected:
+                cluster = clusters.get(str(poc.get("cluster_id")))
+                if not cluster:
+                    raise PipelineError(f"cluster not found for poc {poc.get('id')}")
+                updated = rerun_poc_validation(
+                    poc,
+                    cluster,
+                    target_root=run["target"],
+                    config=config,
+                    run_id=run_id,
+                    findings=findings,
+                    compile_meta=compile_meta,
+                )
+                try:
+                    updated["seed"] = store_cluster_seed(
+                        self.store.run_dir(run_id), cluster, updated, config=config
+                    )
+                except Exception:
+                    pass
+                self.store.put_artefact(run_id, "poc", "poc", updated["id"], updated)
+                self.store.append_audit(
+                    run_id,
+                    "poc",
+                    "poc.rerun",
+                    {
+                        "poc_id": updated["id"],
+                        "cluster_id": updated.get("cluster_id"),
+                        "status": updated.get("status"),
+                        "validated": updated.get("validated"),
+                        "deterministic": updated.get("deterministic"),
+                        "measurement": updated.get("measurement"),
+                    },
+                )
+                updated_list.append(updated)
+        finally:
+            if graph is not None:
+                graph.close()
+        return {"pocs": updated_list, "count": len(updated_list)}
+
     def _advance(self, run: dict[str, Any], *, auto: bool = False) -> dict[str, Any]:
         while True:
+            reason = self._stop_reason()
+            if reason:
+                return self._finalize_stopped(
+                    run, reason, run.get("current_stage")
+                )
             stage = self._next_pending(run)
             if stage is None:
                 run["status"] = "completed"
@@ -187,6 +489,10 @@ class Pipeline:
             )
             try:
                 summary = self._run_stage(run, name)
+            except PipelineCancelled:
+                return self._finalize_stopped(
+                    run, self._stop_reason() or "cancelled", name
+                )
             except Exception as exc:
                 stage["status"] = "failed"
                 stage["error"] = str(exc)
@@ -204,6 +510,10 @@ class Pipeline:
                 )
                 return self.store.get_run(run["id"]) or run
 
+            stop_reason = self._stop_reason()
+            if stop_reason:
+                stage["summary"] = summary
+                return self._finalize_stopped(run, stop_reason, name)
             stage["summary"] = summary
             stage["finished_at"] = now_iso()
             self.store.append_audit(
@@ -361,6 +671,7 @@ class Pipeline:
         "vocabulary": "analysis",
         "triage.summary": "triage",
         "graph.stats": "graph",
+        "changed": "graph",
         "run.options": "system",
         "options": "system",
     }
@@ -546,6 +857,14 @@ class Pipeline:
             raise PipelineError(f"run {run_id} has no exploit artefact yet")
         exploit = update_gate(art["data"], gate_id, status, evidence, actor=actor)
         self.store.put_artefact(run_id, "exploit", "exploit", "exploit", exploit)
+        try:
+            state_path = self.store.run_dir(run_id) / "exploit" / "exploit_state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(
+                json.dumps(exploit, indent=2, default=str) + "\n", encoding="utf-8"
+            )
+        except OSError:
+            pass
         self.store.append_audit(
             run_id,
             "exploit",
@@ -592,21 +911,50 @@ class Pipeline:
         db_path = self._graph_db_path(run_id)
         if db_path.exists():
             db_path.unlink()
-        graph = GraphDB.build(
-            run["target"], db_path, config=run.get("config") or self.config
-        )
+        config = run.get("config") or self.config
+        graph = GraphDB.build(run["target"], db_path, config=config)
         stats = graph.stats()
+        options_art = self.store.get_artefact(run_id, "options")
+        options = options_art["data"] if options_art else {}
+        graph_cfg = config.get("graph", {}) if isinstance(config, dict) else {}
+        changed_info: dict[str, Any] | None = None
+        if options.get("changed_only") or graph_cfg.get("changed_only"):
+            base = options.get("git_base") or graph_cfg.get("git_base")
+            try:
+                ctx = git_changed_context(
+                    run["target"],
+                    base=base,
+                    include_working=bool(graph_cfg.get("git_include_working", True)),
+                )
+                changed_fns = changed_functions_from_graph(graph, ctx)
+                ctx["changed_functions"] = changed_fns
+                ctx["changed_function_ids"] = [fn["id"] for fn in changed_fns]
+                changed_info = ctx
+            except Exception as exc:
+                changed_info = {"error": str(exc), "changed_function_ids": [], "changed_functions": []}
+            self.store.put_artefact(run_id, "graph", "changed", "changed", changed_info, emit_event=False)
         graph.close()
         data = {"db_path": str(db_path), **stats}
         self.store.put_artefact(run_id, "graph", "graph.stats", "graph", data, emit_event=False)
         self.store.append_event(run_id, "graph.indexed", stats)
-        return {
+        summary = {
             "files": stats["files"],
             "functions": stats["functions"],
             "types": stats["types"],
             "edges": stats["edges"],
             "synthetic_edges": stats["synthetic_edges"],
         }
+        if stats.get("languages"):
+            summary["languages"] = stats["languages"]
+        if stats.get("cache_hits") or stats.get("cache_misses"):
+            summary["cache_hits"] = stats.get("cache_hits", 0)
+            summary["cache_misses"] = stats.get("cache_misses", 0)
+        if changed_info is not None:
+            summary["changed_files"] = len(changed_info.get("changed_files") or [])
+            summary["changed_functions"] = len(changed_info.get("changed_function_ids") or [])
+            if changed_info.get("error"):
+                summary["changed_error"] = changed_info["error"]
+        return summary
 
     def _require_artefact(self, run_id: str, artefact_id: str, hint: str) -> dict[str, Any]:
         art = self.store.get_artefact(run_id, artefact_id)
@@ -621,21 +969,33 @@ class Pipeline:
             raise PipelineError(
                 "graph database not found; run the graph stage first or start from 'graph'"
             )
+        options_art = self.store.get_artefact(run_id, "options")
+        options = options_art["data"] if options_art else {}
         graph = GraphDB(db_path)
         try:
-            recon = run_recon(graph)
+            recon = run_recon(
+                graph,
+                config=run.get("config") or self.config,
+                options=options,
+            )
         finally:
             graph.close()
         self.store.put_artefact(run_id, "recon", "recon", "recon", recon)
+        attack = (recon.get("threat_model") or {}).get("attack_surface") or {}
         return {
             "components": len(recon["components"]),
             "entries": len(recon["entries"]),
             "slices": len(recon["slices"]),
+            "exported_functions": attack.get("exported_count", 0),
+            "network_hinted_slices": attack.get("network_entry_count", 0),
             "top_slice": (
                 {
                     "id": recon["slices"][0]["id"],
                     "entry": recon["slices"][0]["entry"],
                     "score": recon["slices"][0]["score"],
+                    "entry_kind": recon["slices"][0].get("entry_kind"),
+                    "network_input_hint": recon["slices"][0].get("network_input_hint"),
+                    "researcher_weight": recon["slices"][0].get("researcher_weight"),
                 }
                 if recon["slices"]
                 else None
@@ -662,8 +1022,13 @@ class Pipeline:
                     "file": s["entry_file"],
                     "component": s["component"],
                     "function_count": s["function_count"],
-                    "files": s["files"][:15],
+                    "files": (s.get("files") or [])[:15],
                     "score": s["score"],
+                    "entry_kind": s.get("entry_kind"),
+                    "network_input_hint": s.get("network_input_hint"),
+                    "protocol_hints": s.get("protocol_hints") or [],
+                    "callers": (s.get("callers") or [])[:3],
+                    "researcher_weight": s.get("researcher_weight"),
                 }
                 for s in all_slices[:20]
             ]
@@ -754,12 +1119,32 @@ class Pipeline:
             finally:
                 graph.close()
 
+        changed_art = self.store.get_artefact(run_id, "changed")
+        changed_only = bool(options.get("changed_only") or ((run.get("config") or {}).get("graph") or {}).get("changed_only"))
+        if changed_only and changed_art:
+            changed_ids = set(changed_art["data"].get("changed_function_ids") or [])
+            filtered_slices = []
+            for s in selected:
+                ids = [fid for fid in (s.get("function_ids") or []) if fid in changed_ids]
+                if not ids:
+                    continue
+                entry_id = s.get("entry_id")
+                if isinstance(entry_id, int) and entry_id not in ids and entry_id in (s.get("function_ids") or []):
+                    ids = [entry_id, *ids]
+                s["function_ids"] = ids
+                s["function_count"] = len(ids)
+                s["changed_only"] = True
+                s["changed_function_count"] = len([fid for fid in ids if fid in changed_ids])
+                filtered_slices.append(s)
+            selected = filtered_slices
+
         data = {
             "selected": selected,
             "total_available": len(all_slices),
             "selected_count": len(selected),
             "hypothesis_overrides": hypotheses,
             "agent_hypotheses": agent_hypotheses,
+            "changed_only": changed_only,
         }
         self.store.put_artefact(run_id, "slicing", "slices", "slices", data)
         return {
@@ -883,7 +1268,7 @@ class Pipeline:
         config = run.get("config") or self.config
         graph = GraphDB(db_path)
         try:
-            base_vocab = build_vocab(config)
+            base_vocab = build_vocab(config, target_dir=run["target"])
             existing_injected = [
                 a["data"]
                 for a in self.store.list_artefacts(run_id, kind="finding")
@@ -903,8 +1288,29 @@ class Pipeline:
             else:
                 final_findings = pass1
                 passes = {"pass1": len(pass1), "pass2": None, "reran": False}
+            analysis_cfg = config.get("analysis", {}) if isinstance(config, dict) else {}
+            if has_additions and analysis_cfg.get("persist_agent_vocab", True):
+                try:
+                    saved = save_target_vocab(run["target"], additions, config)
+                    self.store.append_audit(
+                        run_id,
+                        "analysis",
+                        "vocab.saved",
+                        {"path": saved.get("path"), "written": saved.get("written")},
+                    )
+                except Exception:
+                    pass
         finally:
             graph.close()
+
+        options_art = self.store.get_artefact(run_id, "options")
+        options = options_art["data"] if options_art else {}
+        changed_art = self.store.get_artefact(run_id, "changed")
+        if (options.get("changed_only") or config.get("graph", {}).get("changed_only")) and changed_art:
+            changed_ids = set(changed_art["data"].get("changed_function_ids") or [])
+            final_findings = [f for f in final_findings if f.get("function_id") in changed_ids]
+            if has_additions:
+                passes["changed_only_filtered"] = len(final_findings)
 
         # Remove artifacts from a previous analysis run (keep researcher findings).
         for art in self.store.list_artefacts(run_id, kind="finding", stage="analysis"):
@@ -1052,22 +1458,25 @@ class Pipeline:
         run_id = run["id"]
         clusters = [a["data"] for a in self.store.list_artefacts(run_id, kind="cluster")]
         findings = [a["data"] for a in self.store.list_artefacts(run_id, kind="finding")]
-        config = run.get("config") or self.config
+        config = dict(run.get("config") or self.config)
         run_dir = self.store.run_dir(run_id)
         counts = {"confirmed": 0, "rejected": 0, "error": 0, "planned": 0}
         runnable = [c for c in clusters if c.get("classification") == "real"]
         graph = None
         type_map: dict[str, dict[str, Any]] | None = None
+        compile_meta: dict[str, Any] | None = None
         db_path = self._graph_db_path(run_id)
         if db_path.exists():
             try:
                 graph = GraphDB(db_path)
                 type_map = {t["name"]: t for t in graph.list_types()}
+                compile_meta = graph.stats().get("compile_commands")
             except Exception:
                 graph = None
                 type_map = None
         try:
             for cluster in runnable:
+                self._check_stopped(run_id, "poc")
                 poc = run_poc(
                     cluster,
                     findings,
@@ -1077,7 +1486,12 @@ class Pipeline:
                     run_id=run_id,
                     graph=graph,
                     type_map=type_map,
+                    compile_meta=compile_meta if isinstance(compile_meta, dict) else None,
                 )
+                try:
+                    poc["seed"] = store_cluster_seed(run_dir, cluster, poc, config=config)
+                except Exception:
+                    pass
                 counts[poc["status"]] = counts.get(poc["status"], 0) + 1
                 self.store.put_artefact(run_id, "poc", "poc", poc["id"], poc)
                 self.store.append_audit(
@@ -1092,44 +1506,522 @@ class Pipeline:
                         "measurement": poc.get("measurement"),
                     },
                 )
+            fuzz_cfg = config.get("fuzz", {}) if isinstance(config, dict) else {}
+            if isinstance(fuzz_cfg, dict) and bool(fuzz_cfg.get("enabled")):
+                try:
+                    campaign = run_fuzz_campaign(
+                        run["target"],
+                        config,
+                        run_dir=run_dir,
+                        graph=graph,
+                    )
+                    fuzz_summary = ingest_fuzz_crashes(self.store, run_id, campaign)
+                    self.store.append_audit(
+                        run_id,
+                        "poc",
+                        "fuzz.campaign",
+                        {
+                            "engine": campaign.get("engine"),
+                            "entries": len(campaign.get("entries") or []),
+                            "unique_crashes": campaign.get("unique_crashes"),
+                            "duplicate_crashes": campaign.get("duplicate_crashes"),
+                            "ingested": fuzz_summary.get("ingested"),
+                        },
+                    )
+                except Exception as exc:
+                    self.store.append_audit(
+                        run_id, "poc", "fuzz.error", {"error": str(exc)}
+                    )
+            agent_cfg = config.get("agent", {}) if isinstance(config, dict) else {}
+            if (
+                bool(agent_cfg.get("tool_loops", True))
+                and bool(agent_cfg.get("poc_tool_loops", True))
+                and runnable
+            ):
+                self._run_poc_agent_loop(
+                    run,
+                    runnable,
+                    compile_meta if isinstance(compile_meta, dict) else None,
+                )
         finally:
             if graph is not None:
                 graph.close()
         pocs = [a["data"] for a in self.store.list_artefacts(run_id, kind="poc")]
+        final_counts = {"confirmed": 0, "rejected": 0, "error": 0, "planned": 0}
+        for p in pocs:
+            final_counts[p.get("status", "planned")] = final_counts.get(p.get("status", "planned"), 0) + 1
         return {
             "candidates": len(runnable),
-            "status_counts": counts,
+            "status_counts": final_counts,
             "with_command": sum(1 for p in pocs if p.get("command")),
             "synthesized": sum(1 for p in pocs if p.get("harness_mode") == "synthesized"),
             "auto_validated": sum(
                 1 for p in pocs if (p.get("measurement") or {}).get("auto_harness")
             ),
+            "sanitizer_traces": sum(1 for p in pocs if p.get("sanitizer_trace")),
+            "sanitizer_findings": sum(len(p.get("sanitizer_findings") or []) for p in pocs),
+            "seeds": sum(1 for p in pocs if p.get("seed")),
+            "fuzz_crashes": sum(1 for p in pocs if p.get("harness_mode") == "fuzz"),
         }
+
+    # ----------------------------------------------------- stage agent loops
+    def _stage_path_guard(self, root: Path, path: str) -> Path:
+        p = Path(str(path)).expanduser()
+        if not p.is_absolute():
+            p = (root / p).resolve()
+        try:
+            p.resolve().relative_to(root.resolve())
+        except ValueError as exc:
+            raise PipelineError(f"path outside stage working directory {root}: {p}") from exc
+        return p.resolve()
+
+    def _run_poc_agent_loop(
+        self,
+        run: dict[str, Any],
+        runnable: list[dict[str, Any]],
+        compile_meta: dict[str, Any] | None,
+    ) -> None:
+        run_id = run["id"]
+        config = run.get("config") or self.config
+        agent = Agent(config, self.store, run_id, stage="poc")
+        if not agent.available():
+            agent.run_tool_loop(
+                "poc",
+                AGENT_SYSTEM,
+                "",
+                tools=[],
+                handlers={},
+                purpose="poc_harness_loop",
+            )
+            return
+        pocs = [a["data"] for a in self.store.list_artefacts(run_id, kind="poc")]
+        findings = [a["data"] for a in self.store.list_artefacts(run_id, kind="finding")]
+        pocs_dir = self.store.run_dir(run_id) / "pocs"
+        tools = [
+            _tool_schema("get_pocs", "List current PoC artefacts with status, command, measurement and output excerpt."),
+            _tool_schema("get_clusters", "List triage clusters."),
+            _tool_schema("get_findings", "List findings."),
+            _tool_schema("get_artefacts", "List/fetch run artefacts.", {"kind": {"type": "string"}, "artefact_id": {"type": "string"}}),
+            _tool_schema("read_file", "Read a harness/source file.", {"path": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}}, ["path"]),
+            _tool_schema("edit_file", "Edit a file inside this run's pocs harness directory.", {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}, "replace_all": {"type": "boolean"}}, ["path", "old", "new"]),
+            _tool_schema("write_file", "Write a file inside this run's pocs harness directory.", {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
+            _tool_schema("run_poc", "Recompile/re-run one PoC (by poc_id or cluster_id) and return the updated status.", {"poc_id": {"type": "string"}, "cluster_id": {"type": "string"}}),
+            _tool_schema("analyze_trace", "Parse ASan/GDB/leak output for a PoC.", {"poc_id": {"type": "string"}}, ["poc_id"]),
+        ]
+        summary_findings = {
+            f.get("id"): f for f in findings
+        }
+
+        def get_pocs() -> dict[str, Any]:
+            items = []
+            for p in [a["data"] for a in self.store.list_artefacts(run_id, kind="poc")]:
+                m = p.get("measurement") or {}
+                compile_info = m.get("compile") or {}
+                items.append(
+                    {
+                        "id": p.get("id"),
+                        "cluster_id": p.get("cluster_id"),
+                        "status": p.get("status"),
+                        "validated": p.get("validated"),
+                        "harness_path": p.get("harness_path"),
+                        "harness_function": p.get("harness_function"),
+                        "harness_functions": p.get("harness_functions"),
+                        "returncode": p.get("returncode"),
+                        "compile_flags_source": compile_info.get("compile_flags_source"),
+                        "output_excerpt": (p.get("output_excerpt") or "")[-1200:],
+                        "compile_error": (compile_info.get("output_excerpt") or "")[-1200:] if not compile_info.get("success", True) else None,
+                    }
+                )
+            return {"pocs": items}
+
+        def get_clusters() -> dict[str, Any]:
+            return {"clusters": [a["data"] for a in self.store.list_artefacts(run_id, kind="cluster")][:80]}
+
+        def get_findings() -> dict[str, Any]:
+            return {"findings": [a["data"] for a in self.store.list_artefacts(run_id, kind="finding")][:120]}
+
+        def get_artefacts(kind: str | None = None, artefact_id: str | None = None) -> dict[str, Any]:
+            if artefact_id:
+                art = self.store.get_artefact(run_id, artefact_id)
+                if not art:
+                    raise PipelineError(f"artefact not found: {artefact_id}")
+                return {"artefact": art}
+            return {"artefacts": self.store.list_artefacts(run_id, kind=kind)[:80]}
+
+        def read_file(path: str, start_line: int = 1, end_line: int | None = None) -> dict[str, Any]:
+            p = Path(str(path)).expanduser()
+            if not p.is_absolute():
+                p = (pocs_dir / p).resolve()
+            if not p.is_file():
+                # Allow reading target source files by relative path.
+                alt = Path(str(run["target"])) / str(path)
+                if alt.is_file():
+                    p = alt
+                else:
+                    raise PipelineError(f"file not found: {path}")
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            start = max(1, int(start_line or 1))
+            end = int(end_line) if end_line is not None else min(len(lines), start + 199)
+            end = min(max(end, start), len(lines))
+            return {
+                "path": str(p),
+                "start_line": start,
+                "end_line": end,
+                "total_lines": len(lines),
+                "content": "\n".join(lines[start - 1 : end])[:30000],
+            }
+
+        def edit_file(path: str, old: str, new: str, replace_all: bool = False) -> dict[str, Any]:
+            p = self._stage_path_guard(pocs_dir, path)
+            text = p.read_text(encoding="utf-8", errors="replace")
+            count = text.count(old)
+            if count == 0:
+                raise PipelineError("old text not found")
+            if count > 1 and not replace_all:
+                raise PipelineError(f"old text occurs {count} times")
+            updated = text.replace(old, new) if replace_all else text.replace(old, new, 1)
+            p.write_text(updated, encoding="utf-8")
+            return {"path": str(p), "replacements": count if replace_all else 1}
+
+        def write_file(path: str, content: str) -> dict[str, Any]:
+            p = self._stage_path_guard(pocs_dir, path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(str(content), encoding="utf-8")
+            return {"path": str(p), "bytes_written": len(str(content).encode("utf-8"))}
+
+        def run_poc_tool(poc_id: str | None = None, cluster_id: str | None = None) -> dict[str, Any]:
+            self._check_stopped(run_id, "poc")
+            result = self.rerun_poc(
+                run_id,
+                poc_id=poc_id,
+                cluster_id=cluster_id,
+                compile_meta=compile_meta,
+            )
+            return {
+                "pocs": [
+                    {
+                        "id": p.get("id"),
+                        "cluster_id": p.get("cluster_id"),
+                        "status": p.get("status"),
+                        "validated": p.get("validated"),
+                        "returncode": p.get("returncode"),
+                        "output_excerpt": (p.get("output_excerpt") or "")[-1000:],
+                    }
+                    for p in result["pocs"]
+                ]
+            }
+
+        def analyze_trace_tool(poc_id: str) -> dict[str, Any]:
+            art = self.store.get_artefact(run_id, poc_id)
+            if not art:
+                raise PipelineError(f"poc not found: {poc_id}")
+            poc = art["data"]
+            excerpt = poc.get("output_excerpt") or ""
+            attempts = (poc.get("measurement") or {}).get("attempts") or []
+            texts = [excerpt] + [str(a.get("output_excerpt") or "") for a in attempts]
+            binary = None
+            if poc.get("harness_path"):
+                candidate = Path(str(poc["harness_path"])).with_suffix("")
+                if candidate.is_file():
+                    binary = str(candidate)
+            traces = []
+            for text in texts:
+                if not text:
+                    continue
+                parsed = analyze_trace(text, binary=binary)
+                if parsed.get("asan") or parsed.get("gdb") or parsed.get("leaks"):
+                    traces.append(parsed)
+            return {"poc_id": poc_id, "traces": traces[:4]}
+
+        handlers = {
+            "get_pocs": get_pocs,
+            "get_clusters": get_clusters,
+            "get_findings": get_findings,
+            "get_artefacts": get_artefacts,
+            "read_file": read_file,
+            "edit_file": edit_file,
+            "write_file": write_file,
+            "run_poc": run_poc_tool,
+            "analyze_trace": analyze_trace_tool,
+        }
+        evidence = {
+            "task": (
+                "Review the PoC harness results for this run. Focus on planned/rejected/error "
+                "harnesses (compile errors, missing includes/flags, runtime crashes). You may "
+                "read/edit harness files inside the run's pocs/ directory and call run_poc to "
+                "recompile and re-run them under ASan. Only claim validation when status becomes "
+                "confirmed from measured output."
+            ),
+            "pocs": get_pocs()["pocs"],
+            "clusters": [
+                {
+                    "id": c.get("id"),
+                    "classification": c.get("classification"),
+                    "fields": c.get("fields"),
+                    "functions": c.get("functions"),
+                    "files": c.get("files"),
+                    "finding_ids": c.get("finding_ids"),
+                }
+                for c in runnable[:20]
+            ],
+            "compile_flags_source": (compile_meta or {}).get("origin"),
+            "response_hint": "Call tools as needed; finish with a concise summary when done.",
+        }
+        prompt = json.dumps(evidence, indent=2)
+        loop = agent.run_tool_loop(
+            "poc",
+            AGENT_SYSTEM
+            + " For this stage, act as a bounded PoC engineer with access to the listed tools.",
+            prompt,
+            tools=tools,
+            handlers=handlers,
+            purpose="poc_harness_loop",
+            approval_required={"run_poc"},
+            approval_callback=self.approval_handler,
+        )
+        self.store.append_audit(
+            run_id,
+            "poc",
+            "agent.stage_loop",
+            {
+                "available": loop.get("available"),
+                "turns": loop.get("turns"),
+                "stopped": loop.get("stopped"),
+                "tool_trace": loop.get("tool_trace"),
+                "final_text": loop.get("final_text"),
+                "reasoning": loop.get("reasoning") or None,
+                "usage": loop.get("usage"),
+                "approvals": loop.get("approvals") or [],
+            },
+        )
 
     def _stage_chain(self, run: dict[str, Any]) -> dict[str, Any]:
         run_id = run["id"]
         clusters = [a["data"] for a in self.store.list_artefacts(run_id, kind="cluster")]
         pocs = [a["data"] for a in self.store.list_artefacts(run_id, kind="poc")]
         findings = [a["data"] for a in self.store.list_artefacts(run_id, kind="finding")]
+        config = dict(run.get("config") or self.config)
         chains = build_chains(
             clusters,
             pocs,
             findings=findings,
-            config=run.get("config") or self.config,
+            config=config,
         )
+        verifications: list[dict[str, Any]] = []
+        try:
+            verifications = verify_chains(
+                chains,
+                pocs,
+                target_root=run["target"],
+                config=config,
+                run_dir=self.store.run_dir(run_id),
+            )
+        except Exception as exc:
+            self.store.append_audit(run_id, "chain", "chain.verify.error", {"error": str(exc)})
+        ver_by_chain = {v.get("chain_id"): v for v in verifications}
         for chain in chains:
+            ver = ver_by_chain.get(chain["id"])
+            if ver:
+                chain["verification"] = ver
+                chain["verification_status"] = ver.get("status")
+                chain["phase_verification"] = ver.get("phase_verification") or []
+                chain["effect_comparison"] = ver.get("effect_comparison") or []
+                chain["status"] = (
+                    ver.get("status")
+                    if ver.get("status") in ("verified", "partial", "failed")
+                    else chain.get("status", "planned")
+                )
             self.store.put_artefact(run_id, "chain", "chain", chain["id"], chain)
+        if verifications:
+            self.store.append_audit(
+                run_id,
+                "chain",
+                "chain.verify",
+                {
+                    "chains": [
+                        {
+                            "chain_id": v.get("chain_id"),
+                            "status": v.get("status"),
+                            "same_session": v.get("same_session"),
+                            "predicted_vs_measured": v.get("predicted_vs_measured"),
+                        }
+                        for v in verifications
+                    ]
+                },
+            )
         summary = {
             "chains": len(chains),
             "validated_clusters": [
                 p["cluster_id"] for p in pocs if p.get("status") == "confirmed"
             ],
             "chain_ids": [c["id"] for c in chains],
+            "verification": {v.get("chain_id"): v.get("status") for v in verifications},
         }
+        agent_cfg = config.get("agent", {}) if isinstance(config, dict) else {}
+        if (
+            chains
+            and bool(agent_cfg.get("tool_loops", True))
+            and bool(agent_cfg.get("chain_tool_loops", True))
+        ):
+            try:
+                chain_loop = self._run_chain_agent_loop(run, chains, pocs, clusters)
+                summary["agent_loop"] = {
+                    "available": chain_loop.get("available"),
+                    "turns": chain_loop.get("turns"),
+                    "stopped": chain_loop.get("stopped"),
+                    "tool_calls": len(chain_loop.get("tool_trace") or []),
+                }
+            except Exception as exc:
+                self.store.append_audit(run_id, "chain", "chain.loop.error", {"error": str(exc)})
         self.store.put_artefact(
             run_id, "chain", "chain.summary", "chains", summary, emit_event=False
         )
         return summary
+
+    def _run_chain_agent_loop(
+        self,
+        run: dict[str, Any],
+        chains: list[dict[str, Any]],
+        pocs: list[dict[str, Any]],
+        clusters: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Bounded chain assistant: inspect/verify phases, no target-side actions."""
+        run_id = run["id"]
+        config = run.get("config") or self.config
+        agent = Agent(config, self.store, run_id, stage="chain")
+        tools = [
+            _tool_schema("get_chains", "List chain plans with phase verifications and effect comparisons."),
+            _tool_schema("get_pocs", "List PoCs (no recompile/execute here)."),
+            _tool_schema("get_clusters", "List clusters."),
+            _tool_schema("get_artefacts", "List/fetch run artefacts.", {"kind": {"type": "string"}, "artefact_id": {"type": "string"}}),
+            _tool_schema("analyze_trace", "Parse sanitizer/debugger/leak text.", {"text": {"type": "string"}}, ["text"]),
+            _tool_schema(
+                "verify_chain",
+                "Run the bounded single-session phase verification for a chain.",
+                {"chain_id": {"type": "string"}},
+                ["chain_id"],
+            ),
+            _tool_schema(
+                "record_chain_note",
+                "Attach an auditable note/status to a chain (does not mark gates).",
+                {"chain_id": {"type": "string"}, "note": {"type": "string"}},
+                ["chain_id", "note"],
+            ),
+        ]
+
+        def get_chains() -> dict[str, Any]:
+            return {"chains": chains}
+
+        def get_pocs() -> dict[str, Any]:
+            return {
+                "pocs": [
+                    {
+                        "id": p.get("id"), "cluster_id": p.get("cluster_id"),
+                        "status": p.get("status"), "validated": p.get("validated"),
+                    }
+                    for p in pocs
+                ]
+            }
+
+        def get_clusters() -> dict[str, Any]:
+            return {"clusters": clusters}
+
+        def get_artefacts(kind: str | None = None, artefact_id: str | None = None) -> dict[str, Any]:
+            if artefact_id:
+                art = self.store.get_artefact(run_id, artefact_id)
+                if not art:
+                    raise PipelineError(f"artefact not found: {artefact_id}")
+                return {"artefact": art}
+            return {"artefacts": self.store.list_artefacts(run_id, kind=kind)[:80]}
+
+        def analyze_trace_tool(text: str) -> dict[str, Any]:
+            return {"trace": analyze_trace(text)}
+
+        def verify_chain_tool(chain_id: str) -> dict[str, Any]:
+            chain = next((c for c in chains if c.get("id") == chain_id), None)
+            if not chain:
+                raise PipelineError(f"chain not found: {chain_id}")
+            ver = verify_chain(
+                chain, pocs, target_root=run["target"], config=config,
+                run_dir=self.store.run_dir(run_id),
+            )
+            chain["verification"] = ver
+            chain["verification_status"] = ver.get("status")
+            chain["phase_verification"] = ver.get("phase_verification") or []
+            chain["effect_comparison"] = ver.get("effect_comparison") or []
+            self.store.put_artefact(run_id, "chain", "chain", chain["id"], chain)
+            return {"chain_id": chain_id, "verification": {
+                "status": ver.get("status"), "same_session": ver.get("same_session"),
+                "predicted_vs_measured": ver.get("predicted_vs_measured"),
+                "effect_comparison": ver.get("effect_comparison"),
+            }}
+
+        def record_chain_note_tool(chain_id: str, note: str) -> dict[str, Any]:
+            chain = next((c for c in chains if c.get("id") == chain_id), None)
+            if not chain:
+                raise PipelineError(f"chain not found: {chain_id}")
+            chain.setdefault("agent_notes", []).append({"note": note, "at": now_iso()})
+            self.store.put_artefact(run_id, "chain", "chain", chain["id"], chain)
+            return {"chain_id": chain_id, "notes": chain["agent_notes"]}
+
+        handlers = {
+            "get_chains": get_chains,
+            "get_pocs": get_pocs,
+            "get_clusters": get_clusters,
+            "get_artefacts": get_artefacts,
+            "analyze_trace": analyze_trace_tool,
+            "verify_chain": verify_chain_tool,
+            "record_chain_note": record_chain_note_tool,
+        }
+        prompt = json.dumps(
+            {
+                "task": (
+                    "Review chain composition plans and their single-session phase verification "
+                    "results. You may verify a chain and record concise analytical notes. "
+                    "You cannot execute arbitrary target commands in this stage and must not "
+                    "claim an effect that was not measured."
+                ),
+                "chains": [
+                    {
+                        "id": c.get("id"),
+                        "strategy": c.get("strategy"),
+                        "cluster_ids": c.get("cluster_ids"),
+                        "status": c.get("status"),
+                        "verification_status": c.get("verification_status"),
+                        "effect_comparison": c.get("effect_comparison"),
+                    }
+                    for c in chains
+                ],
+            },
+            indent=2,
+            default=str,
+        )
+        loop = agent.run_tool_loop(
+            "chain",
+            AGENT_SYSTEM
+            + " For this stage, act as a bounded chain composition analyst with no target-side execution.",
+            prompt,
+            tools=tools,
+            handlers=handlers,
+            purpose="chain_phase_loop",
+            approval_required={"verify_chain"},
+            approval_callback=self.approval_handler,
+        )
+        self.store.append_audit(
+            run_id,
+            "chain",
+            "agent.stage_loop",
+            {
+                "available": loop.get("available"),
+                "turns": loop.get("turns"),
+                "stopped": loop.get("stopped"),
+                "tool_trace": loop.get("tool_trace"),
+                "final_text": loop.get("final_text"),
+                "reasoning": loop.get("reasoning") or None,
+                "usage": loop.get("usage"),
+            },
+        )
+        return loop
 
     def _stage_exploit(self, run: dict[str, Any]) -> dict[str, Any]:
         run_id = run["id"]
@@ -1149,6 +2041,13 @@ class Pipeline:
         self.store.put_artefact(run_id, "exploit", "exploit", "exploit", exploit)
         if (exploit.get("lab") or {}).get("enabled"):
             self.store.append_audit(run_id, "exploit", "exploit.lab", exploit["lab"])
+        agent_cfg = config.get("agent", {}) if isinstance(config, dict) else {}
+        agent_loop: dict[str, Any] | None = None
+        if bool(agent_cfg.get("tool_loops", True)) and bool(agent_cfg.get("exploit_tool_loops", True)):
+            agent_loop = self._run_exploit_agent_loop(run, chains, pocs, clusters, exploit)
+        art = self.store.get_artefact(run_id, "exploit")
+        if art:
+            exploit = art["data"]
         passed = [g["id"] for g in exploit["gates"] if g["status"] == "passed"]
         pending = [g["id"] for g in exploit["gates"] if g["status"] == "pending"]
         failed = [g["id"] for g in exploit["gates"] if g["status"] == "failed"]
@@ -1158,7 +2057,266 @@ class Pipeline:
             "gates_pending": pending,
             "gates_failed": failed,
             "lab_enabled": bool((exploit.get("lab") or {}).get("enabled")),
+            "trace_items": len(exploit.get("trace_analysis") or []),
+            "payload_chains": len(exploit.get("payload_composition") or []),
+            "agent_loop": (
+                {
+                    "available": agent_loop.get("available"),
+                    "turns": agent_loop.get("turns"),
+                    "stopped": agent_loop.get("stopped"),
+                    "tool_calls": len(agent_loop.get("tool_trace") or []),
+                }
+                if agent_loop
+                else None
+            ),
         }
+
+    def _run_exploit_agent_loop(
+        self,
+        run: dict[str, Any],
+        chains: list[dict[str, Any]],
+        pocs: list[dict[str, Any]],
+        clusters: list[dict[str, Any]],
+        exploit: dict[str, Any],
+    ) -> dict[str, Any]:
+        run_id = run["id"]
+        config = run.get("config") or self.config
+        agent = Agent(config, self.store, run_id, stage="exploit")
+        tools = [
+            _tool_schema("get_exploit", "Get current exploit gates, payload composition, trace analysis and lab report."),
+            _tool_schema("get_chains", "List chain composition plans."),
+            _tool_schema("get_pocs", "List PoC artefacts with statuses and output excerpts."),
+            _tool_schema("get_clusters", "List clusters."),
+            _tool_schema("get_artefacts", "List/fetch run artefacts.", {"kind": {"type": "string"}, "artefact_id": {"type": "string"}}),
+            _tool_schema("read_file", "Read a target/harness file.", {"path": {"type": "string"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}}, ["path"]),
+            _tool_schema("analyze_trace", "Parse sanitizer/debugger/leak text or a PoC output excerpt.", {"poc_id": {"type": "string"}, "text": {"type": "string"}}),
+            _tool_schema(
+                "run_lab_command",
+                "Execute a configured exploit lab template (setup, compose or exec) via the lab backend and return measured output.",
+                {
+                    "command_name": {"type": "string", "enum": ["setup", "compose", "exec"]},
+                    "chain_id": {"type": "string"},
+                },
+                ["command_name"],
+            ),
+            _tool_schema(
+                "update_gate",
+                "Update a gate only with non-empty measured evidence (from tool output, traces or lab commands).",
+                {
+                    "gate_id": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "passed", "failed"]},
+                    "evidence": {"type": "string"},
+                },
+                ["gate_id", "status"],
+            ),
+            _tool_schema(
+                "add_intervention",
+                "Record an auditable researcher/agent intervention note.",
+                {"note": {"type": "string"}},
+                ["note"],
+            ),
+        ]
+
+        def get_exploit() -> dict[str, Any]:
+            art = self.store.get_artefact(run_id, "exploit")
+            return {"exploit": art["data"] if art else None}
+
+        def get_chains() -> dict[str, Any]:
+            return {"chains": chains}
+
+        def get_pocs() -> dict[str, Any]:
+            return {
+                "pocs": [
+                    {
+                        "id": p.get("id"),
+                        "cluster_id": p.get("cluster_id"),
+                        "status": p.get("status"),
+                        "returncode": p.get("returncode"),
+                        "command": p.get("command"),
+                        "output_excerpt": (p.get("output_excerpt") or "")[-1000:],
+                    }
+                    for p in pocs
+                ]
+            }
+
+        def get_clusters() -> dict[str, Any]:
+            return {"clusters": clusters}
+
+        def get_artefacts(kind: str | None = None, artefact_id: str | None = None) -> dict[str, Any]:
+            if artefact_id:
+                art = self.store.get_artefact(run_id, artefact_id)
+                if not art:
+                    raise PipelineError(f"artefact not found: {artefact_id}")
+                return {"artefact": art}
+            return {"artefacts": self.store.list_artefacts(run_id, kind=kind)[:80]}
+
+        def read_file(path: str, start_line: int = 1, end_line: int | None = None) -> dict[str, Any]:
+            p = Path(str(path)).expanduser()
+            if not p.is_absolute():
+                p = (Path(str(run["target"])) / str(path)).resolve()
+            if not p.is_file():
+                raise PipelineError(f"file not found: {path}")
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            start = max(1, int(start_line or 1))
+            end = int(end_line) if end_line is not None else min(len(lines), start + 199)
+            end = min(max(end, start), len(lines))
+            return {
+                "path": str(p),
+                "start_line": start,
+                "end_line": end,
+                "total_lines": len(lines),
+                "content": "\n".join(lines[start - 1 : end])[:30000],
+            }
+
+        def analyze_trace_tool(poc_id: str | None = None, text: str | None = None) -> dict[str, Any]:
+            if poc_id:
+                art = self.store.get_artefact(run_id, poc_id)
+                if not art:
+                    raise PipelineError(f"poc not found: {poc_id}")
+                poc = art["data"]
+                text = str(poc.get("output_excerpt") or "")
+                for attempt in (poc.get("measurement") or {}).get("attempts") or []:
+                    if attempt.get("output_excerpt"):
+                        text += "\n" + str(attempt["output_excerpt"])
+            if not text:
+                raise PipelineError("poc_id or text is required")
+            binary = None
+            return {"trace": analyze_trace(text, binary=binary)}
+
+        def run_lab_command_tool(command_name: str, chain_id: str | None = None) -> dict[str, Any]:
+            exploit_cfg = config.get("exploit", {}) if isinstance(config, dict) else {}
+            lab_cfg = exploit_cfg.get("lab", {}) if isinstance(exploit_cfg, dict) else {}
+            key = {
+                "setup": "setup_command",
+                "compose": "compose_command",
+                "exec": "exec_command",
+            }.get(command_name)
+            template = lab_cfg.get(key) if key else None
+            if not template:
+                raise PipelineError(f"exploit.lab.{key} is not configured")
+            chain = next((c for c in chains if c.get("id") == chain_id), chains[0] if chains else {})
+            peer = (exploit.get("lab") or {}).get("peer") or {}
+            values = {
+                "target": str(run["target"]),
+                "run_dir": str(self.store.run_dir(run_id)),
+                "run_id": run_id,
+                "chain_id": str(chain.get("id") or ""),
+                "cluster_ids": ",".join(chain.get("cluster_ids") or []),
+                "poc_ids": ",".join(chain.get("poc_ids") or []),
+                "strategy": str(chain.get("strategy") or ""),
+                "peer_dir": str(peer.get("dir") or ""),
+                "peer_port": str(peer.get("port") or ""),
+                "peer_bind": str(peer.get("bind") or ""),
+            }
+            result = _run_lab_command(
+                str(template),
+                values,
+                target_root=str(run["target"]),
+                timeout=float(lab_cfg.get("timeout", 60)),
+                purpose=command_name,
+                extra=values,
+                config=config,
+            )
+            gate_map = {
+                "setup": "lab-setup",
+                "compose": "payload-composed",
+                "exec": "target-executed",
+            }
+            gate_id = gate_map[command_name]
+            detail = (result.get("output_excerpt") or "").strip()[-800:]
+            evidence = (
+                f"agent lab command {command_name} succeeded (rc=0): {detail or 'no output'}"
+                if result.get("success")
+                else f"agent lab command {command_name} failed (rc={result.get('returncode')}): {detail or 'no output'}"
+            )
+            try:
+                self.update_gate(
+                    run_id,
+                    gate_id,
+                    "passed" if result.get("success") else "failed",
+                    evidence,
+                    actor="agent",
+                )
+                result["gate_id"] = gate_id
+                result["gate_status"] = "passed" if result.get("success") else "failed"
+            except Exception as exc:
+                result["gate_error"] = str(exc)
+            return {"command_name": command_name, "result": result, "gate_id": gate_id}
+
+        def update_gate_tool(gate_id: str, status: str, evidence: str = "") -> dict[str, Any]:
+            exploit_data = self.update_gate(run_id, gate_id, status, evidence, actor="agent")
+            gate = next((g for g in exploit_data.get("gates", []) if g.get("id") == gate_id), None)
+            return {"gate": gate, "exploit_status": exploit_data.get("status")}
+
+        def add_intervention_tool(note: str) -> dict[str, Any]:
+            exploit_data = self.add_intervention(run_id, note, actor="agent")
+            return {"interventions": exploit_data.get("interventions") or []}
+
+        handlers = {
+            "get_exploit": get_exploit,
+            "get_chains": get_chains,
+            "get_pocs": get_pocs,
+            "get_clusters": get_clusters,
+            "get_artefacts": get_artefacts,
+            "read_file": read_file,
+            "analyze_trace": analyze_trace_tool,
+            "run_lab_command": run_lab_command_tool,
+            "update_gate": update_gate_tool,
+            "add_intervention": add_intervention_tool,
+        }
+        prompt = json.dumps(
+            {
+                "task": (
+                    "Review the exploit gates, payload composition, trace analysis and lab results. "
+                    "Only mark gates passed/failed using concrete measured evidence already present "
+                    "in tool output. You may run a configured lab command and analyze traces, and "
+                    "record concise interventions. Do not invent addresses or gate evidence."
+                ),
+                "gates": exploit.get("gates"),
+                "payload_composition": exploit.get("payload_composition"),
+                "trace_summary": exploit.get("trace_summary"),
+                "lab": {
+                    "enabled": (exploit.get("lab") or {}).get("enabled"),
+                    "backend": (exploit.get("lab") or {}).get("backend"),
+                    "peer": (exploit.get("lab") or {}).get("peer"),
+                    "setup_ok": ((exploit.get("lab") or {}).get("setup") or {}).get("success"),
+                    "chain_results": (exploit.get("lab") or {}).get("chains"),
+                },
+                "config_lab_commands": {
+                    k: bool((((config.get("exploit") or {}).get("lab") or {}).get(k)))
+                    for k in ("setup_command", "compose_command", "exec_command")
+                },
+            },
+            indent=2,
+            default=str,
+        )
+        loop = agent.run_tool_loop(
+            "exploit",
+            AGENT_SYSTEM
+            + " For this stage, act as a gate-checked exploit workflow assistant.",
+            prompt,
+            tools=tools,
+            handlers=handlers,
+            purpose="exploit_gate_loop",
+            approval_required={"run_lab_command"},
+            approval_callback=self.approval_handler,
+        )
+        self.store.append_audit(
+            run_id,
+            "exploit",
+            "agent.stage_loop",
+            {
+                "available": loop.get("available"),
+                "turns": loop.get("turns"),
+                "stopped": loop.get("stopped"),
+                "tool_trace": loop.get("tool_trace"),
+                "final_text": loop.get("final_text"),
+                "reasoning": loop.get("reasoning") or None,
+                "usage": loop.get("usage"),
+                "approvals": loop.get("approvals") or [],
+            },
+        )
+        return loop
 
 
 def run_detail(store: Store, run_id: str) -> dict[str, Any] | None:

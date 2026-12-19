@@ -107,7 +107,7 @@ THEME_ALIASES = {
     "light": "workbench-light",
 }
 
-SIDE_TABS = ["run", "clusters", "runs", "tools"]
+SIDE_TABS = ["run", "clusters", "runs", "tools", "timeline"]
 
 SLASH_COMMANDS = [
     ("/help", "open help"),
@@ -121,7 +121,12 @@ SLASH_COMMANDS = [
     ("/chains", "list chain plans"),
     ("/exploit", "show exploit gates"),
     ("/events", "recent events"),
-    ("/tools", "open Tools tab"),
+    ("/timeline", "merged event/audit timeline: /timeline [run_id]"),
+    ("/artefact", "inspect artefact: /artefact <run_id> <id>"),
+    ("/diff", "diff artefact: /diff <run_id> <id> [--against FILE]"),
+    ("/tools", "open Tools tab / list LLM tools"),
+    ("/jobs", "background run jobs"),
+    ("/todos", "show/set research task plan"),
     ("/graph", "graph query: /graph <function> [--target DIR]"),
     ("/read", "read file: /read <path> [start_line end_line]"),
     ("/credentials", "list credentials"),
@@ -574,6 +579,7 @@ class WorkbenchApp(App):
                     yield Button("Clusters", id="tab-clusters", classes="side-tab", compact=True)
                     yield Button("Runs", id="tab-runs", classes="side-tab", compact=True)
                     yield Button("Tools", id="tab-tools", classes="side-tab", compact=True)
+                    yield Button("Timeline", id="tab-timeline", classes="side-tab", compact=True)
                 with VerticalScroll(id="side-scroll"):
                     yield Static(id="side-content")
         self._side_buttons = {
@@ -581,6 +587,7 @@ class WorkbenchApp(App):
             "clusters": "tab-clusters",
             "runs": "tab-runs",
             "tools": "tab-tools",
+            "timeline": "tab-timeline",
         }
 
     def on_mount(self) -> None:
@@ -760,7 +767,11 @@ class WorkbenchApp(App):
     def _confirm_from_worker(self, name: str, args: dict[str, Any]) -> bool:
         holder = {"value": False}
         ev = threading.Event()
-        self.events_q.put(("confirm_request", {"name": name, "arguments": args, "event": ev, "holder": holder}))
+        try:
+            preview = self.session._approval_preview(name, args)
+        except Exception:
+            preview = []
+        self.events_q.put(("confirm_request", {"name": name, "arguments": args, "preview": preview, "event": ev, "holder": holder}))
         ev.wait(timeout=600)
         return bool(holder["value"])
 
@@ -880,7 +891,20 @@ class WorkbenchApp(App):
                 pass
 
     def _handle_ui_event(self, kind: str, payload: dict[str, Any]) -> None:
-        if kind == "assistant_start":
+        if kind == "reasoning_start":
+            view = MessageView("notice", "reasoning: ")
+            self._reasoning_view = view
+            self._mount_message(view)
+            self._maybe_scroll()
+        elif kind == "reasoning_delta":
+            if getattr(self, "_reasoning_view", None) is None:
+                self._reasoning_view = MessageView("notice", "reasoning: ")
+                self._mount_message(self._reasoning_view)
+            self._reasoning_view.append(payload.get("text", ""))
+            self._maybe_scroll()
+        elif kind == "reasoning_end":
+            self._reasoning_view = None
+        elif kind == "assistant_start":
             view = MessageView("assistant")
             self.active_assistant = view
             self._mount_message(view)
@@ -950,11 +974,23 @@ class WorkbenchApp(App):
             self._refresh_side_content()
             self._update_topbar()
             self._maybe_scroll()
-        elif kind == "confirm_request":
+        elif kind == "approval_request" or kind == "confirm_request":
+            if kind == "approval_request":
+                preview = payload.get("preview") or []
+                if preview:
+                    text = "approval preview for " + str(payload.get("name")) + ": " + " ; ".join(
+                        str(p).strip() for p in preview[:4]
+                    )
+                    self._mount_message(MessageView("notice", text[:400]))
+                return
             self.pending_confirm = payload
             bar = self.query_one("#confirm", Static)
+            preview = payload.get("preview") or []
+            preview_txt = " · ".join(str(p).strip() for p in preview[:3])[:160]
             bar.update(
-                f"Allow {payload['name']}({_compact_args(payload.get('arguments') or {}, 70)})?   [y] yes   [n/Enter] no"
+                f"Allow {payload['name']}({_compact_args(payload.get('arguments') or {}, 50)})? "
+                + (f"[{preview_txt}] " if preview_txt else "")
+                + " [y] yes   [n/Enter] no"
             )
             bar.add_class("visible")
             self._update_status()
@@ -1113,6 +1149,10 @@ class WorkbenchApp(App):
             self._set_side_tab("tools")
             event.input.clear()
             return
+        if text == "/timeline":
+            self._set_side_tab("timeline")
+            event.input.clear()
+            return
         if text == "/theme" or text.startswith("/theme "):
             self._set_theme(text.removeprefix("/theme").strip())
             event.input.clear()
@@ -1173,7 +1213,9 @@ class WorkbenchApp(App):
                 "evidence": ("EVIDENCE", ["get_findings", "get_clusters", "get_pocs", "get_chains", "get_exploit"]),
                 "actions": ("RESEARCHER", ["inject_finding", "update_gate", "add_intervention"]),
                 "code": ("CODE / SHELL", ["graph_stats", "graph_reachable", "read_file", "shell"]),
-                "other": ("OTHER", ["list_events", "list_credentials"]),
+                "other": ("OTHER", ["list_events", "list_credentials", "diff_artefact"]),
+                "async": ("ASYNC / AGENTS", ["run_start", "run_status", "run_kill", "spawn_subagents", "todo_write", "shell_session", "python_repl"]),
+                "web": ("WEB / MCP", ["web_search", "web_fetch"]),
             }
             for title, (label, names) in groups.items():
                 t.append(label + "\n", style=f"bold {c['evidence']}")
@@ -1188,6 +1230,27 @@ class WorkbenchApp(App):
             for cmd, desc in SLASH_COMMANDS[:12]:
                 t.append(f"  {cmd:<10}", style=c["signal"])
                 t.append(f" {desc}\n", style=c["muted"])
+            content.update(t)
+            return
+        if self.side_tab == "timeline":
+            rid = self.current_run_id()
+            t = Text()
+            t.append("EVENT / AUDIT TIMELINE\n", style=f"bold {c['evidence']}")
+            t.append(f"run: {short_run_id(rid) if rid else 'all runs'}\n\n", style=c["muted"])
+            events = store.list_events(since=0, run_id=rid, limit=500)
+            audits = store.list_audits(run_id=rid)
+            rows: list[tuple[str, str, str]] = []
+            for ev in events[-40:]:
+                rows.append((str(ev.get("created_at") or ""), "event", f"#{ev.get('seq')} {ev.get('type')}"))
+            for a in audits[-40:]:
+                rows.append((str(a.get("created_at") or ""), "audit", f"#{a.get('id')} {a.get('kind')} [{a.get('stage') or '-'}]"))
+            rows.sort(key=lambda x: (x[0], x[1]))
+            for _, kind, label in rows[-30:]:
+                col = c["signal"] if kind == "event" else c["evidence"]
+                t.append(f"  {kind[:1].upper()} {_short(label, 46)}\n", style=col)
+            if not rows:
+                t.append("  (no events/audits yet)", style=c["muted"])
+            t.append("\n/live timeline via /timeline\n", style=c["muted"])
             content.update(t)
             return
         rid = self.current_run_id()

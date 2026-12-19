@@ -35,13 +35,19 @@ class ProviderClient:
         self.resolved = resolved
         self.session_id = session_id
         self.secret = resolved.get("secret")
+        self.last_retry_info: list[dict[str, Any]] = []
 
     @property
     def style(self) -> str:
         return self.resolved.get("style", "openai")
 
     def is_local_server(self) -> bool:
+        if self.resolved.get("local_server_url") and self.resolved.get("local_chat_path"):
+            return False
         return self.style == "opencode-server" or self.resolved.get("provider") == "opencode-server"
+
+    def _local_http_configured(self) -> bool:
+        return bool(self.resolved.get("local_server_url") and self.resolved.get("local_chat_path"))
 
     # ------------------------------------------------ local OpenCode server
     def _opencode_cli_json(self, args: list[str], timeout: float | None = None) -> Any:
@@ -287,10 +293,12 @@ class ProviderClient:
         return "\n\n".join(p for p in parts if p)
 
     @staticmethod
-    def _parse_local_chat_output(text: str, tools_enabled: bool) -> tuple[str, list[dict[str, Any]]]:
+    def _parse_local_chat_output(
+        text: str, tools_enabled: bool
+    ) -> tuple[str, list[dict[str, Any]], str | None]:
         raw = text.strip()
         if not tools_enabled:
-            return raw, []
+            return raw, [], None
         cleaned = raw
         if cleaned.startswith("```"):
             lines = cleaned.splitlines()
@@ -314,10 +322,19 @@ class ProviderClient:
                 except json.JSONDecodeError:
                     obj = None
         if obj is None:
-            return raw, []
-        if not any(k in obj for k in ("text", "tool_calls", "tools")):
-            return raw, []
+            return raw, [], None
+        if not any(k in obj for k in ("text", "tool_calls", "tools", "reasoning", "thinking")):
+            return raw, [], None
         text_out = obj.get("text") if isinstance(obj.get("text"), str) else ""
+        reasoning_out = None
+        for rkey in ("reasoning", "reasoning_content", "thinking"):
+            rval = obj.get(rkey)
+            if isinstance(rval, str) and rval.strip():
+                reasoning_out = rval
+                break
+            if isinstance(rval, dict) and isinstance(rval.get("text"), str):
+                reasoning_out = rval["text"]
+                break
         raw_calls = obj.get("tool_calls") or obj.get("tools") or []
         if isinstance(raw_calls, dict):
             raw_calls = [raw_calls]
@@ -344,7 +361,7 @@ class ProviderClient:
                         "function": {"name": str(name), "arguments": args_str or "{}"},
                     }
                 )
-        return text_out, calls
+        return text_out, calls, reasoning_out
 
     def _chat_stream_local(
         self,
@@ -358,7 +375,9 @@ class ProviderClient:
         del max_tokens, temperature  # one-shot generate/text has no knobs
         prompt = self._local_chat_prompt(messages, tools, system)
         text = self._local_generate(prompt, timeout=timeout)["text"]
-        text_out, calls = self._parse_local_chat_output(text, bool(tools))
+        text_out, calls, reasoning = self._parse_local_chat_output(text, bool(tools))
+        if reasoning:
+            yield {"type": "reasoning_delta", "text": reasoning}
         if text_out:
             yield {"type": "text_delta", "text": text_out}
         if calls:
@@ -366,6 +385,12 @@ class ProviderClient:
         yield {"type": "done", "stop_reason": "tool_calls" if calls else "stop"}
 
     def endpoint(self) -> str:
+        if self._local_http_configured():
+            base = str(self.resolved["local_server_url"]).rstrip("/")
+            path = str(self.resolved["local_chat_path"])
+            if not path.startswith("/"):
+                path = "/" + path
+            return base + path
         base = self.resolved["base_url"].rstrip("/")
         if self.style == "anthropic":
             path = self.resolved["messages_path"]
@@ -383,6 +408,8 @@ class ProviderClient:
         }
         if self.session_id:
             headers["x-opencode-session"] = self.session_id
+        if not self.secret and self._local_http_configured():
+            return headers
         if not self.secret:
             raise ProviderError(
                 "no LLM credential configured; run `vr-harness credentials add` or set OPENCODE_API_KEY"
@@ -424,6 +451,97 @@ class ProviderClient:
             "messages": messages,
         }
 
+    def _resilience(self) -> dict[str, Any]:
+        r = self.resolved.get("resilience") if isinstance(self.resolved.get("resilience"), dict) else {}
+        try:
+            max_retries = max(0, min(int(r.get("max_retries", 2)), 8))
+        except (TypeError, ValueError):
+            max_retries = 2
+        try:
+            backoff = max(0.0, min(float(r.get("backoff_seconds", 0.5)), 30.0))
+        except (TypeError, ValueError):
+            backoff = 0.5
+        try:
+            max_backoff = max(0.0, min(float(r.get("max_backoff_seconds", 8.0)), 60.0))
+        except (TypeError, ValueError):
+            max_backoff = 8.0
+        statuses = r.get("retry_statuses") or [408, 425, 429, 500, 502, 503, 504]
+        try:
+            max_retry_after = max(0.0, min(float(r.get("max_retry_after", 30.0)), 120.0))
+        except (TypeError, ValueError):
+            max_retry_after = 30.0
+        return {
+            "max_retries": max_retries,
+            "backoff_seconds": backoff,
+            "max_backoff_seconds": max_backoff,
+            "retry_statuses": {int(x) for x in statuses if str(x).isdigit()},
+            "max_retry_after": max_retry_after,
+            "respect_retry_after": bool(r.get("respect_retry_after", True)),
+        }
+
+    def _urlopen_with_retries(self, req: Any, url: str, timeout: float) -> Any:
+        cfg = self._resilience()
+        attempts = cfg["max_retries"] + 1
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                return urllib.request.urlopen(req, timeout=float(timeout))
+            except urllib.error.HTTPError as exc:
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                except Exception:
+                    err_body = ""
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                retryable = exc.code in cfg["retry_statuses"] or exc.code == 429
+                if retryable and attempt < attempts - 1:
+                    wait = min(cfg["max_backoff_seconds"], cfg["backoff_seconds"] * (2 ** attempt))
+                    if cfg["respect_retry_after"]:
+                        ra = exc.headers.get("Retry-After") if exc.headers else None
+                        if ra:
+                            try:
+                                wait = min(cfg["max_retry_after"], max(wait, float(ra)))
+                            except (TypeError, ValueError):
+                                pass
+                    self.last_retry_info.append({
+                        "attempt": attempt + 1, "status": exc.code, "wait_s": round(wait, 3),
+                        "url": url, "at": time.time(),
+                    })
+                    time.sleep(wait)
+                    last_exc = exc
+                    continue
+                err_body = redact(err_body, self.secret)[:1000]
+                raise ProviderError(f"HTTP {exc.code} from {url}: {err_body}") from exc
+            except urllib.error.URLError as exc:
+                reason = redact(str(exc.reason), self.secret)
+                if attempt < attempts - 1:
+                    wait = min(cfg["max_backoff_seconds"], cfg["backoff_seconds"] * (2 ** attempt))
+                    self.last_retry_info.append({
+                        "attempt": attempt + 1, "error": reason[:200],
+                        "wait_s": round(wait, 3), "url": url, "at": time.time(),
+                    })
+                    time.sleep(wait)
+                    last_exc = exc
+                    continue
+                raise ProviderError(f"request to {url} failed: {reason}") from exc
+            except socket.timeout as exc:
+                if attempt < attempts - 1:
+                    wait = min(cfg["max_backoff_seconds"], cfg["backoff_seconds"] * (2 ** attempt))
+                    self.last_retry_info.append({
+                        "attempt": attempt + 1, "error": "timeout",
+                        "wait_s": round(wait, 3), "url": url, "at": time.time(),
+                    })
+                    time.sleep(wait)
+                    last_exc = exc
+                    continue
+                raise ProviderError(f"request to {url} timed out after {timeout}s") from exc
+        if last_exc:
+            raise ProviderError(f"request to {url} failed after retries: {last_exc}")
+        raise ProviderError(f"request to {url} failed")
+
     def complete(
         self,
         prompt: str,
@@ -442,26 +560,8 @@ class ProviderClient:
         body = self._body(system, prompt, max_tokens or 1500, temperature)
         data = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=float(resolved_timeout)) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")
-            except Exception:
-                err_body = ""
-            finally:
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-            err_body = redact(err_body, self.secret)[:1000]
-            raise ProviderError(f"HTTP {exc.code} from {url}: {err_body}") from exc
-        except urllib.error.URLError as exc:
-            reason = redact(str(exc.reason), self.secret)
-            raise ProviderError(f"request to {url} failed: {reason}") from exc
-        except socket.timeout as exc:
-            raise ProviderError(f"request to {url} timed out after {resolved_timeout}s") from exc
+        with self._urlopen_with_retries(req, url, float(resolved_timeout)) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -473,6 +573,7 @@ class ProviderClient:
         usage = payload.get("usage") if isinstance(payload, dict) else None
         return {
             "text": text,
+            "reasoning": self._extract_reasoning(payload),
             "usage": usage,
             "model": self.resolved.get("model"),
             "provider": self.resolved.get("provider"),
@@ -526,25 +627,7 @@ class ProviderClient:
         resolved_timeout = timeout or self.resolved.get("timeout") or 60
         data = json.dumps(body).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        try:
-            return urllib.request.urlopen(req, timeout=float(resolved_timeout))
-        except urllib.error.HTTPError as exc:
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")
-            except Exception:
-                err_body = ""
-            finally:
-                try:
-                    exc.close()
-                except Exception:
-                    pass
-            err_body = redact(err_body, self.secret)[:1000]
-            raise ProviderError(f"HTTP {exc.code} from {url}: {err_body}") from exc
-        except urllib.error.URLError as exc:
-            reason = redact(str(exc.reason), self.secret)
-            raise ProviderError(f"request to {url} failed: {reason}") from exc
-        except socket.timeout as exc:
-            raise ProviderError(f"request to {url} timed out after {resolved_timeout}s") from exc
+        return self._urlopen_with_retries(req, url, float(resolved_timeout))
 
     @staticmethod
     def _anthropic_messages(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str | None]:
@@ -671,15 +754,18 @@ class ProviderClient:
             )
         return out
 
-    def _parse_nonstream_chat(self, payload: Any) -> tuple[str, list[dict[str, Any]], str | None]:
+    def _parse_nonstream_chat(
+        self, payload: Any
+    ) -> tuple[str, list[dict[str, Any]], str | None, str | None]:
         if not isinstance(payload, dict):
-            return str(payload), [], None
+            return str(payload), [], None, None
+        reasoning = self._extract_reasoning(payload)
         if "choices" in payload and payload["choices"]:
             choice = payload["choices"][0]
             msg = choice.get("message") or {}
             text = self._content_to_text(msg.get("content"))
             calls = self._normalize_tool_calls(msg.get("tool_calls") or [])
-            return text, calls, choice.get("finish_reason")
+            return text, calls, choice.get("finish_reason"), reasoning
         if "content" in payload and isinstance(payload["content"], list):
             texts: list[str] = []
             calls: list[dict[str, Any]] = []
@@ -699,8 +785,53 @@ class ProviderClient:
                             },
                         }
                     )
-            return "".join(texts), calls, payload.get("stop_reason")
-        return self._extract_text(payload), [], None
+            return "".join(texts), calls, payload.get("stop_reason"), reasoning
+        return self._extract_text(payload), [], None, reasoning
+
+    @classmethod
+    def _extract_reasoning(cls, payload: Any) -> str | None:
+        """Extract only provider-exposed reasoning/thinking fields (never hidden CoT)."""
+        if not isinstance(payload, dict):
+            return None
+        parts: list[str] = []
+
+        def add(val: Any) -> None:
+            if isinstance(val, str) and val.strip():
+                parts.append(val)
+            elif isinstance(val, dict):
+                for key in ("text", "content", "thinking", "reasoning"):
+                    if isinstance(val.get(key), str) and val[key].strip():
+                        parts.append(val[key])
+                        break
+
+        msg: Any = payload.get("message")
+        if isinstance(msg, dict):
+            for key in ("reasoning_content", "reasoning", "thinking"):
+                add(msg.get(key))
+        if not parts and "choices" in payload and payload.get("choices"):
+            choice = payload["choices"][0]
+            if isinstance(choice, dict):
+                for key in ("reasoning_content", "reasoning", "thinking"):
+                    add(choice.get(key))
+                cmsg = choice.get("message") or {}
+                if isinstance(cmsg, dict):
+                    for key in ("reasoning_content", "reasoning", "thinking"):
+                        add(cmsg.get(key))
+        for key in ("reasoning_content", "reasoning", "thinking"):
+            add(payload.get(key))
+        content = payload.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") in ("thinking", "reasoning"):
+                    add(block.get("thinking") or block.get("text") or block.get("reasoning"))
+        if parts:
+            # De-duplicate identical values from top-level/message mirrors.
+            seen: list[str] = []
+            for part in parts:
+                if part not in seen:
+                    seen.append(part)
+            return "\n".join(seen)
+        return None
 
     def chat_stream(
         self,
@@ -753,7 +884,9 @@ class ProviderClient:
                     raise ProviderError(
                         f"non-JSON response: {redact(raw[:500], self.secret)}"
                     ) from exc
-                text, calls, finish = self._parse_nonstream_chat(payload)
+                text, calls, finish, reasoning = self._parse_nonstream_chat(payload)
+                if reasoning:
+                    yield {"type": "reasoning_delta", "text": reasoning}
                 if text:
                     yield {"type": "text_delta", "text": text}
                 if calls:
@@ -790,6 +923,10 @@ class ProviderClient:
                             }
                         elif cb.get("type") == "text" and cb.get("text"):
                             yield {"type": "text_delta", "text": cb["text"]}
+                        elif cb.get("type") in ("thinking", "reasoning"):
+                            initial = cb.get("thinking") or cb.get("text") or ""
+                            if initial:
+                                yield {"type": "reasoning_delta", "text": initial}
                     elif ctype == "content_block_delta":
                         idx = int(chunk.get("index", 0))
                         delta = chunk.get("delta") or {}
@@ -798,6 +935,10 @@ class ProviderClient:
                             text = delta.get("text") or ""
                             if text:
                                 yield {"type": "text_delta", "text": text}
+                        elif dtype in ("thinking_delta", "reasoning_delta"):
+                            thought = delta.get("thinking") or delta.get("text") or delta.get("reasoning") or ""
+                            if thought:
+                                yield {"type": "reasoning_delta", "text": thought}
                         elif dtype == "input_json_delta":
                             acc = blocks.setdefault(
                                 idx, {"id": f"call_{idx}", "name": "", "arguments": ""}
@@ -852,6 +993,9 @@ class ProviderClient:
                 if choice.get("finish_reason"):
                     finish_reason = choice["finish_reason"]
                 delta = choice.get("delta") or choice.get("message") or {}
+                thought = self._extract_reasoning(delta)
+                if thought:
+                    yield {"type": "reasoning_delta", "text": thought}
                 text = self._content_to_text(delta.get("content"))
                 if text:
                     yield {"type": "text_delta", "text": text}

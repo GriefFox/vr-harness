@@ -892,7 +892,18 @@ class InlineChat:
     # --------------------------------------------------------- session hooks
     def _on_event(self, kind: str, payload: dict[str, Any]) -> None:
         p = self.p
-        if kind == "assistant_start":
+        if kind == "reasoning_start":
+            self._reasoning_body = []
+        elif kind == "reasoning_delta":
+            chunk = payload.get("text") or ""
+            if chunk:
+                self._reasoning_body = getattr(self, "_reasoning_body", []) + [chunk]
+                self.console.print(
+                    Text("◇ reasoning  " + chunk, style=f"italic {p['muted']}", overflow="fold")
+                )
+        elif kind == "reasoning_end":
+            self._reasoning_body = []
+        elif kind == "assistant_start":
             self._assistant_body = []
             self._assistant_live = None
             self._assistant_ts = datetime.now().strftime("%H:%M")

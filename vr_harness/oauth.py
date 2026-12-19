@@ -66,18 +66,13 @@ def _pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
-def device_authorization_flow(
+def device_authorization_start(
     *,
     client_id: str,
     device_authorization_endpoint: str,
-    token_endpoint: str,
     scope: str | None = None,
-    open_browser: bool = True,
-    timeout: float = 600.0,
-    print_fn: Callable[[str], None] = print,
-    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """RFC 8628 device authorization grant (user code + browser URL)."""
+    """Start RFC 8628 device authorization and return the user-code challenge."""
     if not client_id:
         raise OAuthError("client_id is required for device flow")
     form = {"client_id": client_id}
@@ -90,11 +85,74 @@ def device_authorization_flow(
         )
     device_code = start.get("device_code")
     user_code = start.get("user_code")
-    verify_uri = start.get("verification_uri_complete") or start.get("verification_uri") or start.get("verification_url")
+    verify_uri = (
+        start.get("verification_uri_complete")
+        or start.get("verification_uri")
+        or start.get("verification_url")
+    )
     if not device_code or not user_code or not verify_uri:
         raise OAuthError(f"incomplete device authorization response: {start}")
-    expires_in = float(start.get("expires_in") or timeout)
-    interval = float(start.get("interval") or 5)
+    return {
+        "device_code": str(device_code),
+        "user_code": str(user_code),
+        "verification_uri": str(verify_uri),
+        "verification_uri_complete": start.get("verification_uri_complete"),
+        "expires_in": float(start.get("expires_in") or 600),
+        "interval": float(start.get("interval") or 5),
+        "scope": scope,
+        "client_id": client_id,
+    }
+
+
+def device_authorization_poll(
+    *,
+    client_id: str,
+    device_code: str,
+    token_endpoint: str,
+) -> dict[str, Any]:
+    """Poll the token endpoint once for a pending device authorization."""
+    form = {
+        "grant_type": DEVICE_GRANT_TYPE,
+        "device_code": str(device_code),
+        "client_id": client_id,
+    }
+    token = _post_form(token_endpoint, form)
+    err = token.get("error")
+    if not err:
+        if not token.get("access_token"):
+            raise OAuthError(f"token response missing access_token: {token}")
+        token.setdefault("token_type", "Bearer")
+        token["_oauth_flow"] = "device"
+        return token
+    if err in ("authorization_pending", "slow_down"):
+        return {"pending": True, "error": err, "interval": token.get("interval")}
+    if err in ("expired_token", "access_denied"):
+        raise OAuthError(f"device authorization {err}: {token.get('error_description', '')}")
+    raise OAuthError(f"token polling failed: {err}: {token.get('error_description', '')}")
+
+
+def device_authorization_flow(
+    *,
+    client_id: str,
+    device_authorization_endpoint: str,
+    token_endpoint: str,
+    scope: str | None = None,
+    open_browser: bool = True,
+    timeout: float = 600.0,
+    print_fn: Callable[[str], None] = print,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """RFC 8628 device authorization grant (user code + browser URL)."""
+    start = device_authorization_start(
+        client_id=client_id,
+        device_authorization_endpoint=device_authorization_endpoint,
+        scope=scope,
+    )
+    device_code = start["device_code"]
+    verify_uri = start["verification_uri"]
+    user_code = start["user_code"]
+    expires_in = float(start["expires_in"] or timeout)
+    interval = float(start["interval"] or 5)
     print_fn(f"Open this URL in a browser: {verify_uri}")
     print_fn(f"Enter code: {user_code}")
     print_fn("Waiting for authorization...")
@@ -104,29 +162,18 @@ def device_authorization_flow(
         except Exception:
             pass
     deadline = time.monotonic() + min(timeout, expires_in)
-    poll_form = {
-        "grant_type": DEVICE_GRANT_TYPE,
-        "device_code": str(device_code),
-        "client_id": client_id,
-    }
     while time.monotonic() < deadline:
         sleep_fn(interval)
-        token = _post_form(token_endpoint, poll_form)
-        err = token.get("error")
-        if not err:
-            if not token.get("access_token"):
-                raise OAuthError(f"token response missing access_token: {token}")
-            token.setdefault("token_type", "Bearer")
-            token["_oauth_flow"] = "device"
-            return token
-        if err == "authorization_pending":
+        token = device_authorization_poll(
+            client_id=client_id,
+            device_code=device_code,
+            token_endpoint=token_endpoint,
+        )
+        if token.get("pending"):
+            if token.get("error") == "slow_down":
+                interval = float(token.get("interval") or interval + 5)
             continue
-        if err == "slow_down":
-            interval = float(token.get("interval") or interval + 5)
-            continue
-        if err in ("expired_token", "access_denied"):
-            raise OAuthError(f"device authorization {err}: {token.get('error_description', '')}")
-        raise OAuthError(f"token polling failed: {err}: {token.get('error_description', '')}")
+        return token
     raise OAuthError("device authorization timed out")
 
 
@@ -261,6 +308,36 @@ def authorization_code_flow(
     token.setdefault("token_type", "Bearer")
     token["_oauth_flow"] = "browser"
     return token
+
+
+def refresh_access_token(
+    *,
+    token_endpoint: str,
+    client_id: str,
+    refresh_token: str,
+    scope: str | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Exchange a refresh token for a new access token."""
+    if not token_endpoint or not client_id or not refresh_token:
+        raise OAuthError("token_endpoint, client_id and refresh_token are required")
+    form = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+    }
+    if scope:
+        form["scope"] = scope
+    payload = _post_form(token_endpoint, form, timeout=timeout)
+    if payload.get("error"):
+        raise OAuthError(
+            f"token refresh failed: {payload.get('error')}: {payload.get('error_description', '')}"
+        )
+    if not payload.get("access_token"):
+        raise OAuthError(f"refresh response missing access_token: {payload}")
+    payload.setdefault("token_type", "Bearer")
+    payload["_oauth_flow"] = "refresh"
+    return payload
 
 
 def oauth_metadata(config: dict[str, Any], provider: str) -> dict[str, Any]:

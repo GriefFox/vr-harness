@@ -1,7 +1,13 @@
 from __future__ import annotations
 
+import base64
+import copy
 import os
 import secrets
+import shutil
+import subprocess
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -72,30 +78,214 @@ def provider_preset(provider: str) -> dict[str, Any]:
     return PROVIDER_PRESETS.get(provider, {})
 
 
+SENSITIVE_CRED_FIELDS = ("secret", "refresh_token", "id_token")
+
+
+def _keyring_available() -> str | None:
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("keyring"):
+            return "keyring"
+    except Exception:
+        pass
+    if shutil.which("secret-tool"):
+        return "secret-tool"
+    return None
+
+
+def _keyring_set(name: str, value: str) -> None:
+    backend = _keyring_available()
+    if backend == "keyring":
+        import keyring  # type: ignore
+
+        keyring.set_password("vr-harness", name, value)
+        return
+    if backend == "secret-tool":
+        proc = subprocess.run(
+            ["secret-tool", "store", "--label", f"vr-harness {name}", "service", "vr-harness", "username", name],
+            input=value, text=True, capture_output=True, timeout=10,
+        )
+        if proc.returncode != 0:
+            raise CredentialError(f"secret-tool store failed: {(proc.stderr or '').strip()[:200]}")
+        return
+    raise CredentialError("OS keyring backend unavailable (install python keyring or libsecret secret-tool)")
+
+
+def _keyring_get(name: str) -> str | None:
+    backend = _keyring_available()
+    if backend == "keyring":
+        import keyring  # type: ignore
+
+        return keyring.get_password("vr-harness", name)
+    if backend == "secret-tool":
+        proc = subprocess.run(
+            ["secret-tool", "lookup", "service", "vr-harness", "username", name],
+            text=True, capture_output=True, timeout=10,
+        )
+        return (proc.stdout or "").rstrip("\n") if proc.returncode == 0 and proc.stdout else None
+    return None
+
+
+def _keyring_delete(name: str) -> None:
+    backend = _keyring_available()
+    try:
+        if backend == "keyring":
+            import keyring  # type: ignore
+
+            keyring.delete_password("vr-harness", name)
+        elif backend == "secret-tool":
+            subprocess.run(
+                ["secret-tool", "clear", "service", "vr-harness", "username", name],
+                capture_output=True, timeout=10,
+            )
+    except Exception:
+        pass
+
+
 class CredentialStore:
     """OpenCode-style provider credential/subscription store.
 
     Supports API keys and subscription/OAuth tokens. Secrets can be stored
-    directly or as `{env:NAME}` references. The file is written with mode 0600.
+    directly, encrypted at rest (openssl AES-256-CBC/PBKDF2), or in the OS
+    keyring (`VR_HARNESS_CREDENTIAL_STORE=file|encrypted|keyring`). Secrets may
+    also be `{env:NAME}` references. File mode is 0600.
     """
 
-    def __init__(self, data_dir: str | Path):
+    def __init__(
+        self,
+        data_dir: str | Path,
+        *,
+        backend: str | None = None,
+        passphrase: str | None = None,
+        config: dict[str, Any] | None = None,
+    ):
         self.data_dir = Path(data_dir).expanduser()
         self.path = self.data_dir / "credentials.json"
+        cred_cfg = (config or {}).get("credentials") if isinstance(config, dict) else {}
+        cred_cfg = cred_cfg if isinstance(cred_cfg, dict) else {}
+        chosen = (
+            backend
+            or os.environ.get("VR_HARNESS_CREDENTIAL_STORE")
+            or cred_cfg.get("backend")
+            or "file"
+        )
+        self.backend = str(chosen).strip().lower()
+        if self.backend == "auto":
+            if _keyring_available():
+                self.backend = "keyring"
+            elif os.environ.get("VR_HARNESS_CREDENTIAL_PASSPHRASE") or (self.data_dir / "credential.key").is_file():
+                self.backend = "encrypted"
+            else:
+                self.backend = "file"
+        if self.backend not in ("file", "encrypted", "keyring"):
+            self.backend = "file"
+        self.passphrase = (
+            passphrase
+            or os.environ.get("VR_HARNESS_CREDENTIAL_PASSPHRASE")
+            or cred_cfg.get("passphrase")
+        )
+        self.key_file = self.data_dir / "credential.key"
         self.data: dict[str, Any] = {"active": {}, "credentials": []}
         self._load()
 
+    # ------------------------------------------------------ secret backends
+    def _openssl_key_ref(self) -> tuple[str, str | None]:
+        if self.passphrase:
+            return "env:VR_HARNESS_CREDENTIAL_PASSPHRASE", str(self.passphrase)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        if not self.key_file.is_file():
+            self.key_file.write_text(secrets.token_urlsafe(32) + "\n", encoding="utf-8")
+            try:
+                os.chmod(self.key_file, 0o600)
+            except OSError:
+                pass
+        return f"file:{self.key_file}", None
+
+    def _openssl(self, data: bytes, *, decrypt: bool, timeout: float = 10.0) -> bytes:
+        binary = shutil.which("openssl")
+        if not binary:
+            raise CredentialError("encrypted credential store requires the openssl CLI")
+        key_ref, env_pass = self._openssl_key_ref()
+        args = [
+            binary, "enc", "-aes-256-cbc", "-salt", "-pbkdf2",
+            "-pass", key_ref,
+        ]
+        if decrypt:
+            args.append("-d")
+        env = dict(os.environ)
+        if env_pass:
+            env["VR_HARNESS_CREDENTIAL_PASSPHRASE"] = env_pass
+        proc = subprocess.run(
+            args, input=data, capture_output=True, timeout=timeout, env=env
+        )
+        if proc.returncode != 0:
+            raise CredentialError(
+                "credential decryption failed (wrong passphrase/key?)"
+                if decrypt
+                else f"credential encryption failed: {(proc.stderr or b'').decode('utf-8', 'replace')[:200]}"
+            )
+        return proc.stdout
+
+    def _encrypt_value(self, value: str) -> str:
+        if not value or str(value).startswith("{env:"):
+            return value
+        ct = self._openssl(str(value).encode("utf-8"), decrypt=False)
+        return "enc:v1:" + base64.b64encode(ct).decode("ascii")
+
+    def _decrypt_value(self, value: str) -> str:
+        if not isinstance(value, str) or not value.startswith("enc:v1:"):
+            return value
+        raw = base64.b64decode(value[len("enc:v1:") :])
+        return self._openssl(raw, decrypt=True).decode("utf-8", "replace")
+
+    def _serialize(self) -> dict[str, Any]:
+        data = copy.deepcopy(self.data)
+        if self.backend == "file":
+            return data
+        for rec in data.get("credentials", []):
+            cid = str(rec.get("id") or "")
+            for field in SENSITIVE_CRED_FIELDS:
+                val = rec.get(field)
+                if not val or not isinstance(val, str) or val.startswith("{env:"):
+                    continue
+                if self.backend == "keyring":
+                    kname = f"{cid}:{field}"
+                    _keyring_set(kname, val)
+                    rec[field] = "keyring:" + kname
+                elif self.backend == "encrypted":
+                    rec[field] = self._encrypt_value(val)
+        return data
+
     def _load(self) -> None:
-        if self.path.is_file():
-            data = read_json(self.path)
-            if isinstance(data, dict):
-                self.data = {
-                    "active": dict(data.get("active") or {}),
-                    "credentials": list(data.get("credentials") or []),
-                }
+        if not self.path.is_file():
+            return
+        data = read_json(self.path)
+        if not isinstance(data, dict):
+            return
+        creds = list(data.get("credentials") or [])
+        for rec in creds:
+            for field in SENSITIVE_CRED_FIELDS:
+                val = rec.get(field)
+                if not isinstance(val, str):
+                    continue
+                if val.startswith("keyring:"):
+                    fetched = _keyring_get(val[len("keyring:") :])
+                    if fetched is not None:
+                        rec[field] = fetched
+                elif val.startswith("enc:v1:"):
+                    try:
+                        rec[field] = self._decrypt_value(val)
+                    except CredentialError:
+                        rec[field] = None
+        self.data = {
+            "active": dict(data.get("active") or {}),
+            "credentials": creds,
+        }
 
     def _save(self) -> None:
-        write_json(self.path, self.data, mode=0o600)
+        payload = self._serialize()
+        write_json(self.path, payload, mode=0o600)
 
     @staticmethod
     def _mask_secret_source(secret: str | None) -> str | None:
@@ -196,6 +386,9 @@ class CredentialStore:
         target = next((r for r in creds if r.get("id") == credential_id), None)
         if not target:
             return False
+        if self.backend == "keyring":
+            for field in SENSITIVE_CRED_FIELDS:
+                _keyring_delete(f"{credential_id}:{field}")
         self.data["credentials"] = [r for r in creds if r.get("id") != credential_id]
         for provider, active_id in list(self.data.get("active", {}).items()):
             if active_id == credential_id:
@@ -209,6 +402,34 @@ class CredentialStore:
                     self.data["active"].pop(provider, None)
         self._save()
         return True
+
+    def update_oauth_token(self, credential_id: str, token: dict[str, Any]) -> dict[str, Any] | None:
+        """Persist refreshed OAuth token material while preserving credential id."""
+        rec = self.get(credential_id)
+        if not rec:
+            return None
+        if token.get("access_token"):
+            rec["secret"] = str(token["access_token"])
+        if token.get("refresh_token"):
+            rec["refresh_token"] = str(token["refresh_token"])
+        if token.get("token_type"):
+            rec["token_type"] = token["token_type"]
+        if token.get("scope"):
+            rec["scope"] = token["scope"]
+        if token.get("id_token"):
+            rec["id_token"] = token["id_token"]
+        if token.get("expires_in") is not None:
+            rec["expires_in"] = token["expires_in"]
+            try:
+                rec["expires_at"] = time.time() + float(token["expires_in"])
+            except (TypeError, ValueError):
+                pass
+        oauth_meta = dict(rec.get("oauth") or {})
+        oauth_meta["refreshed_at"] = now_iso()
+        rec["oauth"] = oauth_meta
+        rec["token_updated_at"] = now_iso()
+        self._save()
+        return rec
 
     def activate(self, credential_id: str) -> dict[str, Any]:
         rec = self.get(credential_id)
@@ -239,6 +460,85 @@ class CredentialStore:
                 return rec
         creds = self.data.get("credentials", [])
         return creds[0] if creds else None
+
+
+def credential_expired(cred: dict[str, Any], skew_seconds: float = 30.0) -> bool:
+    expires_at = cred.get("expires_at")
+    if expires_at is None:
+        expires_in = cred.get("expires_in")
+        if expires_in is None:
+            return False
+        try:
+            expires_at = float(expires_in) + datetime.fromisoformat(str(cred.get("created_at"))).timestamp()
+        except Exception:
+            return False
+    try:
+        return float(expires_at) <= time.time() + skew_seconds
+    except (TypeError, ValueError):
+        return False
+
+
+def refresh_oauth_if_needed(
+    store: CredentialStore,
+    cred: dict[str, Any] | None,
+    config: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Refresh an expired OAuth credential when refresh metadata is available."""
+    if not cred or cred.get("kind") not in ("oauth", "subscription"):
+        return cred
+    refresh_token = cred.get("refresh_token")
+    if not refresh_token:
+        return cred
+    oauth_meta = dict(cred.get("oauth") or {})
+    oauth_cfg = (config or {}).get("oauth", {}) if isinstance(config, dict) else {}
+    providers = oauth_cfg.get("providers", {}) if isinstance(oauth_cfg, dict) else {}
+    provider_meta = providers.get(cred.get("provider")) if isinstance(providers, dict) else None
+    if not isinstance(provider_meta, dict):
+        provider_meta = {}
+    should_refresh = credential_expired(cred)
+    missing_expiry = cred.get("expires_at") is None and cred.get("expires_in") is None
+    if not should_refresh and missing_expiry:
+        policy = oauth_cfg if isinstance(oauth_cfg, dict) else {}
+        refresh_missing = (
+            bool(policy.get("refresh_without_expiry"))
+            or bool(provider_meta.get("refresh_without_expiry"))
+            or bool(oauth_meta.get("refresh_without_expiry"))
+        )
+        interval = float(
+            policy.get("refresh_interval_seconds")
+            or provider_meta.get("refresh_interval_seconds")
+            or oauth_meta.get("refresh_interval_seconds")
+            or 300
+        )
+        last = oauth_meta.get("refreshed_at") or cred.get("token_updated_at") or cred.get("created_at")
+        try:
+            last_ts = datetime.fromisoformat(str(last).replace("Z", "+00:00")).timestamp() if last else 0.0
+        except Exception:
+            last_ts = 0.0
+        if refresh_missing and (time.time() - last_ts) >= max(1.0, interval):
+            should_refresh = True
+    if not should_refresh:
+        return cred
+    token_endpoint = oauth_meta.get("token_endpoint") or provider_meta.get("token_endpoint")
+    client_id = oauth_meta.get("client_id") or provider_meta.get("client_id")
+    if not token_endpoint or not client_id:
+        return cred
+    from .oauth import OAuthError, refresh_access_token
+
+    try:
+        token = refresh_access_token(
+            token_endpoint=str(token_endpoint),
+            client_id=str(client_id),
+            refresh_token=str(refresh_token),
+            scope=cred.get("scope") or provider_meta.get("scope"),
+            timeout=float(provider_meta.get("timeout", 30)),
+        )
+    except OAuthError as exc:
+        raise CredentialError(
+            f"OAuth token refresh failed for provider '{cred.get('provider')}': {exc}"
+        ) from exc
+    store.update_oauth_token(str(cred["id"]), token)
+    return store.get(str(cred["id"])) or cred
 
 
 def resolve_provider(config: dict[str, Any], store: CredentialStore | None = None) -> dict[str, Any]:
@@ -273,6 +573,8 @@ def resolve_provider(config: dict[str, Any], store: CredentialStore | None = Non
                         provider = "opencode"
                 requires_secret = provider != "opencode-server"
 
+    if cred is not None and store is not None:
+        cred = refresh_oauth_if_needed(store, cred, config)
     preset = provider_preset(provider)
     secret = None
     credential_id = None
@@ -340,5 +642,48 @@ def resolve_provider(config: dict[str, Any], store: CredentialStore | None = Non
         "messages_path": messages_path or "",
         "max_tokens_field": cred_max_tokens_field or config.get("max_tokens_field") or "max_tokens",
         "opencode_bin": config.get("opencode_bin") or "opencode",
+        "local_server_url": config.get("local_server_url") or (cred.get("local_server_url") if cred else None) or "",
+        "local_chat_path": config.get("local_chat_path") or (cred.get("local_chat_path") if cred else None) or "",
         "timeout": config.get("agent", {}).get("timeout", 60),
+        "resilience": dict(config.get("resilience") or {}) if isinstance(config.get("resilience"), dict) else {},
     }
+
+
+def resolve_provider_chain(
+    config: dict[str, Any], store: CredentialStore | None = None
+) -> list[dict[str, Any]]:
+    """Resolve primary provider plus configured fallback provider/model chain."""
+    chain: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    primary = resolve_provider(config, store)
+    key = (
+        primary.get("provider"), primary.get("model"),
+        primary.get("base_url"), primary.get("credential_id"),
+    )
+    chain.append(primary)
+    seen.add(key)
+    raw_fallbacks = config.get("fallbacks")
+    if not isinstance(raw_fallbacks, list):
+        raw_fallbacks = []
+    for item in raw_fallbacks[:8]:
+        if not isinstance(item, dict):
+            continue
+        sub = copy.deepcopy(config)
+        sub.pop("fallbacks", None)
+        for k, v in item.items():
+            if v is not None:
+                sub[k] = v
+        try:
+            resolved = resolve_provider(sub, store)
+        except CredentialError:
+            continue
+        key = (
+            resolved.get("provider"), resolved.get("model"),
+            resolved.get("base_url"), resolved.get("credential_id"),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        resolved["fallback_of"] = primary.get("provider")
+        chain.append(resolved)
+    return chain

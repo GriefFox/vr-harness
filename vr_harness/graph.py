@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import bisect
+import gzip
+import hashlib
 import json
 import os
 import re
 import sqlite3
+import time
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
@@ -30,13 +33,29 @@ CONTROL_KEYWORDS = {
     "enum",
 }
 
+C_SUFFIXES = (".c", ".h")
+CPP_SUFFIXES = (".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".C", ".H", ".CPP", ".CC")
+SOURCE_SUFFIXES = C_SUFFIXES + CPP_SUFFIXES
+
+
+def is_cpp_path(path: str | Path) -> bool:
+    return Path(str(path)).suffix in CPP_SUFFIXES
+
+
+def language_for_path(path: str | Path) -> str:
+    return "cpp" if is_cpp_path(path) else "c"
+
+
 HEADER_FORBIDDEN_RE = re.compile(
     r"\b(if|for|while|switch|return|else|do|sizeof|typedef|case|goto)\b"
 )
-FUNC_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(([^;{}]*?)\)\s*\{", re.DOTALL)
+FUNC_RE = re.compile(
+    r"\b(?P<name>(?:[A-Za-z_]\w*::)*~?[A-Za-z_]\w*)\s*\(([^;{}]*?)\)\s*(?:const\s*)?\{",
+    re.DOTALL,
+)
 CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 TYPE_RE = re.compile(
-    r"(?P<typedef>\btypedef\s+)?\b(?P<kind>struct|union|enum)\s*(?P<tag>[A-Za-z_]\w*)?\s*\{"
+    r"(?P<typedef>\btypedef\s+)?\b(?P<kind>struct|union|enum|class)\s*(?P<tag>[A-Za-z_]\w*)?\s*\{"
 )
 FP_FIELD_RE = re.compile(r"\(\s*\*\s*([A-Za-z_]\w*)\s*\)\s*\(")
 FP_ASSIGN_FIELD_RE = re.compile(
@@ -134,16 +153,21 @@ def parse_param_names(params: str) -> list[str]:
     params = params.strip()
     if not params or params == "void":
         return []
-    # Split top-level commas (respect parentheses).
+    # Split top-level commas (respect parentheses and C++ template brackets).
     chunks: list[str] = []
     depth = 0
+    angle = 0
     cur: list[str] = []
     for ch in params:
         if ch == "(":
             depth += 1
         elif ch == ")":
             depth = max(0, depth - 1)
-        if ch == "," and depth == 0:
+        elif ch == "<":
+            angle += 1
+        elif ch == ">":
+            angle = max(0, angle - 1)
+        if ch == "," and depth == 0 and angle == 0:
             chunks.append("".join(cur))
             cur = []
         else:
@@ -155,6 +179,8 @@ def parse_param_names(params: str) -> list[str]:
         c = chunk.strip()
         if not c or c == "void" or c == "...":
             continue
+        # Strip C++ default arguments before extracting the parameter name.
+        c = re.sub(r"\s*=\s*[^,]+$", "", c).strip()
         m = PARAM_FP_RE.search(c)
         if m:
             names.append(m.group(1))
@@ -201,10 +227,11 @@ def parse_c_file(path: Path, root: Path) -> dict[str, Any]:
     consumed_until = -1
 
     for m in FUNC_RE.finditer(stripped):
-        name = m.group(1)
-        if name in CONTROL_KEYWORDS:
+        name = m.group("name")
+        base_name = name.split("::")[-1].lstrip("~")
+        if base_name in CONTROL_KEYWORDS or name in CONTROL_KEYWORDS:
             continue
-        name_pos = m.start(1)
+        name_pos = m.start("name")
         if name_pos < consumed_until:
             continue
         params = m.group(2)
@@ -234,18 +261,22 @@ def parse_c_file(path: Path, root: Path) -> dict[str, Any]:
             pass
         end_line = line_of(close_brace)
         is_static = bool(re.search(r"\bstatic\b", header))
+        is_template = bool(re.search(r"\btemplate\s*<", header))
         signature = re.sub(
             r"\s+", " ", (header + " " + name + "(" + params + ")")
         ).strip()
         functions.append(
             {
-                "name": name,
+                "name": base_name if "::" not in name else base_name,
+                "qualname": name,
                 "file": rel,
+                "language": language_for_path(path),
                 "start_line": start_line,
                 "end_line": end_line,
                 "header": header.strip(),
                 "signature": signature,
                 "is_static": is_static,
+                "is_template": is_template,
                 "params": parse_param_names(params),
                 "body": body,
                 "body_start_line": line_of(open_brace + 1),
@@ -326,6 +357,7 @@ def parse_c_file(path: Path, root: Path) -> dict[str, Any]:
         "functions": functions,
         "types": types,
         "lines": raw.count("\n") + (0 if raw.endswith("\n") else 1),
+        "language": language_for_path(path),
         "parser": "lexical",
     }
 
@@ -352,18 +384,103 @@ def _merge_lexical_missing(clang_parsed: dict[str, Any], lexical: dict[str, Any]
     existing.sort(key=lambda f: (f["start_line"], f["name"]))
     types = clang_parsed.setdefault("types", [])
     seen_types = {t.get("name") for t in types}
+    seen_tags = {str(t.get("name", "")).split("::")[-1] for t in types}
     types_added = 0
     for t in lexical.get("types") or []:
-        if t.get("name") in seen_types:
+        if t.get("name") in seen_types or t.get("name") in seen_tags:
             continue
         types.append(dict(t))
         seen_types.add(t.get("name"))
+        seen_tags.add(str(t.get("name", "")).split("::")[-1])
         types_added += 1
     if funcs_added:
         clang_parsed["lexical_functions_merged"] = funcs_added
     if types_added:
         clang_parsed["lexical_types_merged"] = types_added
     return funcs_added, types_added
+
+
+def _parse_cache_settings(config: dict[str, Any] | None) -> tuple[Path | None, bool]:
+    graph_cfg = (config or {}).get("graph", {}) if isinstance(config, dict) else {}
+    if not bool(graph_cfg.get("cache_parsed", True)):
+        return None, False
+    explicit = graph_cfg.get("cache_dir")
+    if explicit:
+        p = Path(str(explicit)).expanduser()
+        return p, True
+    try:
+        from .config import resolve_data_dir
+
+        data_dir = resolve_data_dir(config or {})
+    except Exception:
+        data_dir = Path(os.environ.get("VR_HARNESS_DATA_DIR") or (Path.home() / ".local/share/vr-harness"))
+    return Path(data_dir).expanduser() / "graph_cache" / "parsed_files", True
+
+
+def _file_meta(path: Path) -> dict[str, Any]:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raw = b""
+    try:
+        stat = path.stat()
+        mtime = stat.st_mtime
+        size = stat.st_size
+    except OSError:
+        mtime = None
+        size = None
+    return {
+        "sha": hashlib.sha256(raw).hexdigest(),
+        "mtime": mtime,
+        "size": size,
+        "language": language_for_path(path),
+    }
+
+
+def _parse_cache_key(
+    path: Path,
+    root: Path,
+    config: dict[str, Any] | None,
+    compile_cmds: dict[str, dict[str, Any]] | None,
+    meta: dict[str, Any],
+) -> str:
+    graph_cfg = (config or {}).get("graph", {}) if isinstance(config, dict) else {}
+    entry = (compile_cmds or {}).get(str(path.resolve()))
+    fingerprint = {
+        "sha": meta.get("sha"),
+        "backend": graph_cfg.get("clang_backend") or "auto",
+        "parser": graph_cfg.get("parser") or "auto",
+        "args": graph_cfg.get("clang_args") or [],
+        "include_dirs": graph_cfg.get("include_dirs") or [],
+        "defines": graph_cfg.get("defines") or [],
+        "entry": json.dumps(entry, sort_keys=True) if entry else None,
+        "rel": str(path.relative_to(root)).replace("\\", "/"),
+    }
+    return hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode("utf-8")).hexdigest()[:32]
+
+
+def _parse_cache_load(cache_dir: Path, key: str) -> dict[str, Any] | None:
+    path = cache_dir / f"{key}.json.gz"
+    if not path.is_file():
+        return None
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _parse_cache_save(cache_dir: Path, key: str, parsed: dict[str, Any]) -> None:
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        path = cache_dir / f"{key}.json.gz"
+        tmp = path.with_suffix(".tmp")
+        with gzip.open(tmp, "wt", encoding="utf-8") as fh:
+            json.dump(parsed, fh, default=str)
+        os.replace(tmp, path)
+    except Exception:
+        pass
 
 
 _PARSE_WORKER_STATE: dict[str, Any] = {}
@@ -374,6 +491,8 @@ def _init_parse_worker(
     config: dict[str, Any] | None,
     compile_cmds: dict[str, dict[str, Any]] | None,
     use_clang: bool,
+    cache_dir: str | None = None,
+    cache_enabled: bool = False,
 ) -> None:
     _PARSE_WORKER_STATE.clear()
     _PARSE_WORKER_STATE.update(
@@ -382,6 +501,8 @@ def _init_parse_worker(
             "config": config,
             "compile_cmds": compile_cmds,
             "use_clang": use_clang,
+            "cache_dir": Path(cache_dir) if cache_dir else None,
+            "cache_enabled": cache_enabled,
         }
     )
 
@@ -429,18 +550,47 @@ def _parse_one_for_index(
         }
 
 
+def _parse_file_cached(
+    path: Path,
+    root: Path,
+    config: dict[str, Any] | None,
+    compile_cmds: dict[str, dict[str, Any]] | None,
+    use_clang: bool,
+    cache_dir: Path | None,
+    cache_enabled: bool,
+) -> dict[str, Any]:
+    meta = _file_meta(path)
+    if cache_enabled and cache_dir is not None:
+        key = _parse_cache_key(path, root, config, compile_cmds, meta)
+        cached = _parse_cache_load(cache_dir, key)
+        if cached is not None:
+            cached["cache_hit"] = True
+            cached.update(meta)
+            return cached
+    parsed = _parse_one_for_index(path, root, config, compile_cmds, use_clang)
+    parsed.update(meta)
+    if cache_enabled and cache_dir is not None:
+        key = _parse_cache_key(path, root, config, compile_cmds, meta)
+        _parse_cache_save(cache_dir, key, parsed)
+    parsed["cache_hit"] = False
+    return parsed
+
+
 def _parse_worker(path_str: str) -> dict[str, Any]:
     state = _PARSE_WORKER_STATE
-    return _parse_one_for_index(
+    return _parse_file_cached(
         Path(path_str),
         state["root"],
         state["config"],
         state["compile_cmds"],
         state["use_clang"],
+        state.get("cache_dir"),
+        bool(state.get("cache_enabled")),
     )
 
 
 def index_codebase(root: str | Path, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    build_started = time.time()
     root = Path(root).expanduser().resolve()
     if not root.exists():
         raise FileNotFoundError(f"target directory does not exist: {root}")
@@ -466,7 +616,7 @@ def index_codebase(root: str | Path, config: dict[str, Any] | None = None) -> di
         path
         for path in sorted(root.rglob("*"))
         if path.is_file()
-        and path.suffix in (".c", ".h")
+        and path.suffix in SOURCE_SUFFIXES
         and not any(part in skip_dirs for part in path.relative_to(root).parts)
     ]
     try:
@@ -490,11 +640,20 @@ def index_codebase(root: str | Path, config: dict[str, Any] | None = None) -> di
             compile_meta = {"origin": "none", "error": str(exc)}
     preparsed: dict[Path, dict[str, Any]] = {}
     clang_probe: dict[str, Any] | None = None
+    cache_dir, cache_enabled = _parse_cache_settings(config)
 
     def parse_one(path: Path) -> dict[str, Any]:
         if path in preparsed:
             return preparsed[path]
-        return _parse_one_for_index(path, root, config, compile_cmds, use_clang and clang_mod is not None)
+        return _parse_file_cached(
+            path,
+            root,
+            config,
+            compile_cmds,
+            use_clang and clang_mod is not None,
+            cache_dir,
+            cache_enabled,
+        )
 
     # Without compile_commands.json, many real-world trees fail clang fast on
     # missing generated headers. Probe a spread of files before paying clang
@@ -547,7 +706,14 @@ def index_codebase(root: str | Path, config: dict[str, Any] | None = None) -> di
                     max_workers=jobs,
                     mp_context=ctx,
                     initializer=_init_parse_worker,
-                    initargs=(str(root), config, compile_cmds, True),
+                    initargs=(
+                        str(root),
+                        config,
+                        compile_cmds,
+                        True,
+                        str(cache_dir) if cache_dir is not None else None,
+                        cache_enabled,
+                    ),
                 ) as pool:
                     for path, parsed in zip(
                         pending_paths,
@@ -703,16 +869,28 @@ def index_codebase(root: str | Path, config: dict[str, Any] | None = None) -> di
                     )
 
     # Resolve direct calls.
+    callers_by_id = {fn["id"]: fn for fn in all_funcs}
     for call in calls:
         matches = funcs_by_name.get(call["callee"], [])
         if not matches:
             continue
-        caller = next((fn for fn in all_funcs if fn["id"] == call["function_id"]), None)
+        caller = callers_by_id.get(call["function_id"])
         caller_file = caller["file"] if caller else None
         same_file = [m for m in matches if m["file"] == caller_file]
         targets = same_file or matches
         for t in targets:
             add_edge(call["function_id"], t["id"], "direct", call["line"], via=call["callee"])
+    # C++ method calls parsed lexically appear as field calls; resolve methods
+    # by name to the indexed method definitions.
+    for fc in field_calls:
+        matches = funcs_by_name.get(fc["field"], [])
+        if not matches:
+            continue
+        caller = callers_by_id.get(fc["function_id"])
+        caller_file = caller["file"] if caller else None
+        same_file = [m for m in matches if m["file"] == caller_file]
+        for t in same_file or matches:
+            add_edge(fc["function_id"], t["id"], "direct", fc["line"], via=fc["field"])
 
     # Resolve function pointer assignments and indirect calls.
     field_targets: dict[str, set[str]] = {}
@@ -736,6 +914,197 @@ def index_codebase(root: str | Path, config: dict[str, Any] | None = None) -> di
             for t in funcs_by_name.get(target_name, []):
                 add_edge(call["function_id"], t["id"], "synthetic", call["line"], via=call["callee"])
 
+    # Callback / function-pointer target propagation beyond simple assignments:
+    # - function values passed as arguments bind to callee parameters;
+    # - parameters copied into locals/fields/arrays propagate those targets;
+    # - calls through a parameter/local/field get synthetic edges to targets.
+    def _iter_body_calls(stripped_body: str, body_start: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for m in CALL_RE.finditer(stripped_body):
+            callee = m.group(1)
+            if callee in CONTROL_KEYWORDS:
+                continue
+            open_paren = stripped_body.find("(", m.end(1))
+            if open_paren < 0:
+                continue
+            depth = 0
+            close_paren = -1
+            for i in range(open_paren, len(stripped_body)):
+                ch = stripped_body[i]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        close_paren = i
+                        break
+            if close_paren < 0:
+                continue
+            args_text = stripped_body[open_paren + 1 : close_paren]
+            args: list[str] = []
+            depth = 0
+            angle = 0
+            cur: list[str] = []
+            for ch in args_text:
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth = max(0, depth - 1)
+                elif ch == "<":
+                    angle += 1
+                elif ch == ">":
+                    angle = max(0, angle - 1)
+                if ch == "," and depth == 0 and angle == 0:
+                    args.append("".join(cur).strip())
+                    cur = []
+                else:
+                    cur.append(ch)
+            if cur and "".join(cur).strip():
+                args.append("".join(cur).strip())
+            line_no = body_start + stripped_body[: m.start(1)].count("\n")
+            out.append({"callee": callee, "args": args, "line": line_no})
+        return out
+
+    def _targets_for_caller(caller_file: str, callee_name: str) -> list[dict[str, Any]]:
+        matches = funcs_by_name.get(callee_name, [])
+        if not matches:
+            return []
+        same = [m for m in matches if m["file"] == caller_file]
+        return same or matches
+
+    callback_bindings: dict[tuple[int, str], set[str]] = {}
+    for fn in all_funcs:
+        stripped_body = strip_c(fn.get("body") or "")
+        body_start = int(fn.get("body_start_line") or fn.get("start_line") or 1)
+        fn_calls = _iter_body_calls(stripped_body, body_start)
+        file_targets: dict[str, set[str]] = {}
+        # Array-element / pointer-array assignments: handlers[i] = foo;
+        for am in re.finditer(
+            r"\b([A-Za-z_]\w*)\s*\[[^\]]*\]\s*=\s*&?\s*([A-Za-z_]\w*)\s*;",
+            stripped_body,
+        ):
+            base, rhs = am.group(1), am.group(2)
+            if rhs in funcs_by_name:
+                file_targets.setdefault(base, set()).add(rhs)
+        # Struct field assignments from local/param function pointers.
+        for am in re.finditer(
+            r"\b[A-Za-z_]\w*\s*(?:->|\.)\s*([A-Za-z_]\w*)\s*=\s*&?\s*([A-Za-z_]\w*)\s*;",
+            stripped_body,
+        ):
+            field_name, rhs = am.group(1), am.group(2)
+            if rhs in funcs_by_name:
+                file_targets.setdefault(field_name, set()).add(rhs)
+        for call in fn_calls:
+            caller_file = fn["file"]
+            callee_name = call["callee"]
+            # Direct call targets: bind callback arguments to callee parameters.
+            for target_def in _targets_for_caller(caller_file, callee_name):
+                tparams = target_def.get("params") or []
+                for ai, arg in enumerate(call["args"]):
+                    if ai >= len(tparams):
+                        break
+                    arg_clean = re.sub(r"^\([^)]*\)\s*", "", arg.strip()).lstrip("&").strip()
+                    idents = re.findall(r"\b([A-Za-z_]\w*)\b", arg_clean)
+                    arg_targets: set[str] = set()
+                    for ident in idents:
+                        if ident in funcs_by_name:
+                            arg_targets.add(ident)
+                        arg_targets.update(file_targets.get(ident, set()))
+                        arg_targets.update(var_targets.get(ident, set()))
+                        arg_targets.update(callback_bindings.get((fn["id"], ident), set()))
+                    if arg_targets:
+                        pname = tparams[ai]
+                        key = (target_def["id"], pname)
+                        callback_bindings.setdefault(key, set()).update(arg_targets)
+            # Indirect calls through callback variables/fields/params.
+            indirect_targets: set[str] = set()
+            indirect_targets.update(callback_bindings.get((fn["id"], callee_name), set()))
+            indirect_targets.update(file_targets.get(callee_name, set()))
+            indirect_targets.update(var_targets.get(callee_name, set()))
+            indirect_targets.update(field_targets.get(callee_name, set()))
+            if callee_name in funcs_by_name:
+                indirect_targets = set()
+            for target_name in indirect_targets:
+                for t in funcs_by_name.get(target_name, []):
+                    add_edge(fn["id"], t["id"], "synthetic", call["line"], via=callee_name)
+
+    # Propagate callback bindings through assignments (local/param/field copying)
+    # and further argument passing for a few fixed-point rounds.
+    for _ in range(4):
+        changed = False
+        for fn in all_funcs:
+            stripped_body = strip_c(fn.get("body") or "")
+            body_start = int(fn.get("body_start_line") or fn.get("start_line") or 1)
+            local_bindings: dict[tuple[int, str], set[str]] = {}
+            for (bid, pname), targets in callback_bindings.items():
+                if bid == fn["id"]:
+                    local_bindings[(fn["id"], pname)] = set(targets)
+            fn_calls = _iter_body_calls(stripped_body, body_start)
+            # Direct assignment `lhs = rhs` and field assignment `x.f = rhs`.
+            for am in re.finditer(
+                r"\b([A-Za-z_]\w*)\s*(?:->|\.)?\s*([A-Za-z_]\w*)?\s*=\s*&?\s*([A-Za-z_]\w*)\s*;",
+                stripped_body,
+            ):
+                lhs_base = am.group(1)
+                rhs = am.group(3)
+                rhs_targets = set()
+                for ident in (rhs,):
+                    rhs_targets.update(local_bindings.get((fn["id"], ident), set()))
+                    rhs_targets.update(var_targets.get(ident, set()))
+                    if ident in funcs_by_name:
+                        rhs_targets.add(ident)
+                if not rhs_targets:
+                    continue
+                key = (fn["id"], lhs_base)
+                before = set(callback_bindings.get(key, set()))
+                callback_bindings.setdefault(key, set()).update(rhs_targets)
+                if callback_bindings[key] != before:
+                    changed = True
+            # Pass bound parameters/locals as arguments to direct callees.
+            for call in fn_calls:
+                for target_def in _targets_for_caller(fn["file"], call["callee"]):
+                    tparams = target_def.get("params") or []
+                    for ai, arg in enumerate(call["args"]):
+                        if ai >= len(tparams):
+                            break
+                        arg_clean = re.sub(r"^\([^)]*\)\s*", "", arg.strip()).lstrip("&").strip()
+                        idents = re.findall(r"\b([A-Za-z_]\w*)\b", arg_clean)
+                        arg_targets: set[str] = set()
+                        for ident in idents:
+                            if ident in funcs_by_name:
+                                arg_targets.add(ident)
+                            arg_targets.update(callback_bindings.get((fn["id"], ident), set()))
+                            arg_targets.update(var_targets.get(ident, set()))
+                        if arg_targets:
+                            key = (target_def["id"], tparams[ai])
+                            before = set(callback_bindings.get(key, set()))
+                            callback_bindings.setdefault(key, set()).update(arg_targets)
+                            if callback_bindings[key] != before:
+                                changed = True
+            # Synthetic edges for calls through bound locals/params/fields.
+            for call in fn_calls:
+                callee_name = call["callee"]
+                if callee_name in funcs_by_name:
+                    continue
+                targets = set(callback_bindings.get((fn["id"], callee_name), set()))
+                targets.update(var_targets.get(callee_name, set()))
+                targets.update(field_targets.get(callee_name, set()))
+                for target_name in targets:
+                    for t in funcs_by_name.get(target_name, []):
+                        key = (fn["id"], t["id"], "synthetic")
+                        if key not in edge_keys:
+                            add_edge(fn["id"], t["id"], "synthetic", call["line"], via=callee_name)
+                            changed = True
+        if not changed:
+            break
+
+    languages: dict[str, int] = {}
+    for f in files:
+        lang = f.get("language") or language_for_path(f.get("path", ""))
+        languages[lang] = languages.get(lang, 0) + 1
+    cache_hits = sum(1 for f in files if f.get("cache_hit"))
+    cache_misses = len(files) - cache_hits
+
     return {
         "root": str(root),
         "files": files,
@@ -753,6 +1122,10 @@ def index_codebase(root: str | Path, config: dict[str, Any] | None = None) -> di
             int(f.get("lexical_functions_merged") or 0) for f in files
         ),
         "lexical_types_merged": sum(int(f.get("lexical_types_merged") or 0) for f in files),
+        "languages": languages,
+        "cache_hits": cache_hits,
+        "cache_misses": cache_misses,
+        "build_ms": int((time.time() - build_started) * 1000),
     }
 
 
@@ -762,7 +1135,10 @@ CREATE TABLE IF NOT EXISTS files (
     path TEXT PRIMARY KEY,
     component TEXT NOT NULL,
     lines INTEGER NOT NULL,
-    sha TEXT
+    sha TEXT,
+    mtime REAL,
+    size INTEGER,
+    language TEXT NOT NULL DEFAULT 'c'
 );
 CREATE TABLE IF NOT EXISTS functions (
     id INTEGER PRIMARY KEY,
@@ -776,7 +1152,10 @@ CREATE TABLE IF NOT EXISTS functions (
     is_static INTEGER NOT NULL,
     params_json TEXT NOT NULL,
     body TEXT NOT NULL,
-    body_start_line INTEGER NOT NULL DEFAULT 1
+    body_start_line INTEGER NOT NULL DEFAULT 1,
+    qualname TEXT,
+    is_template INTEGER NOT NULL DEFAULT 0,
+    language TEXT NOT NULL DEFAULT 'c'
 );
 CREATE INDEX IF NOT EXISTS idx_functions_name ON functions(name);
 CREATE INDEX IF NOT EXISTS idx_functions_file ON functions(file);
@@ -820,7 +1199,31 @@ class GraphDB:
         self.conn = sqlite3.connect(str(self.path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after the initial schema on existing DBs."""
+        migrations = {
+            "files": {
+                "mtime": "REAL",
+                "size": "INTEGER",
+                "language": "TEXT NOT NULL DEFAULT 'c'",
+            },
+            "functions": {
+                "qualname": "TEXT",
+                "is_template": "INTEGER NOT NULL DEFAULT 0",
+                "language": "TEXT NOT NULL DEFAULT 'c'",
+            },
+        }
+        for table, cols in migrations.items():
+            existing = {
+                row["name"]
+                for row in self.conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col, decl in cols.items():
+                if col not in existing:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
     def close(self) -> None:
         self.conn.close()
@@ -864,26 +1267,34 @@ class GraphDB:
                     "INSERT INTO meta (key, value) VALUES ('compile_commands', ?)",
                     (json.dumps(indexed["compile_commands"]),),
                 )
-            for key in ("lexical_functions_merged", "lexical_types_merged"):
+            for key in ("lexical_functions_merged", "lexical_types_merged", "cache_hits", "cache_misses", "build_ms"):
                 if indexed.get(key):
                     db.conn.execute(
                         "INSERT INTO meta (key, value) VALUES (?, ?)",
                         (key, str(int(indexed[key]))),
                     )
+            if indexed.get("languages"):
+                db.conn.execute(
+                    "INSERT INTO meta (key, value) VALUES ('languages', ?)",
+                    (json.dumps(indexed["languages"]),),
+                )
             for f in indexed["files"]:
                 db.conn.execute(
-                    "INSERT INTO files (path, component, lines, sha) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO files (path, component, lines, sha, mtime, size, language) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (
                         f["path"],
                         component_for_file(f["path"]),
                         f["lines"],
-                        f.get("error"),
+                        f.get("sha") or f.get("error"),
+                        f.get("mtime"),
+                        f.get("size"),
+                        f.get("language") or language_for_path(f["path"]),
                     ),
                 )
             for fn in indexed["functions"]:
                 db.conn.execute(
-                    "INSERT INTO functions (id, name, file, component, start_line, end_line, header, signature, is_static, params_json, body, body_start_line)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO functions (id, name, file, component, start_line, end_line, header, signature, is_static, params_json, body, body_start_line, qualname, is_template, language)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         fn["id"],
                         fn["name"],
@@ -897,6 +1308,9 @@ class GraphDB:
                         json.dumps(fn["params"]),
                         fn["body"],
                         fn["body_start_line"],
+                        fn.get("qualname") or fn["name"],
+                        1 if fn.get("is_template") else 0,
+                        fn.get("language") or language_for_path(fn["file"]),
                     ),
                 )
             for t in indexed["types"]:
@@ -963,19 +1377,27 @@ class GraphDB:
                 stats["compile_commands"] = json.loads(row["value"])
             except Exception:
                 pass
-        for key in ("lexical_functions_merged", "lexical_types_merged"):
+        for key in ("lexical_functions_merged", "lexical_types_merged", "cache_hits", "cache_misses", "build_ms"):
             row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
             if row:
                 try:
                     stats[key] = int(row["value"])
                 except Exception:
                     pass
+        row = self.conn.execute("SELECT value FROM meta WHERE key='languages'").fetchone()
+        if row:
+            try:
+                stats["languages"] = json.loads(row["value"])
+            except Exception:
+                pass
         return stats
 
     def _func_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        keys = set(row.keys())
         return {
             "id": row["id"],
             "name": row["name"],
+            "qualname": (row["qualname"] if "qualname" in keys else None) or row["name"],
             "file": row["file"],
             "component": row["component"],
             "start_line": row["start_line"],
@@ -983,6 +1405,8 @@ class GraphDB:
             "header": row["header"],
             "signature": row["signature"],
             "is_static": bool(row["is_static"]),
+            "is_template": bool(row["is_template"]) if "is_template" in keys else False,
+            "language": (row["language"] if "language" in keys else None) or language_for_path(row["file"]),
             "params": json.loads(row["params_json"]),
             "body": row["body"],
             "body_start_line": row["body_start_line"],
@@ -992,8 +1416,8 @@ class GraphDB:
         clauses = []
         params: list[Any] = []
         if name is not None:
-            clauses.append("name = ?")
-            params.append(name)
+            clauses.append("(name = ? OR qualname = ?)")
+            params.extend([name, name])
         if file is not None:
             clauses.append("file = ?")
             params.append(file)
@@ -1009,13 +1433,15 @@ class GraphDB:
     def function_summaries(self) -> list[dict[str, Any]]:
         """Lightweight function metadata without bodies/params (for recon)."""
         rows = self.conn.execute(
-            "SELECT id, name, file, component, start_line, end_line, header, signature, is_static"
+            "SELECT id, name, file, component, start_line, end_line, header, signature, is_static,"
+            " qualname, is_template, language"
             " FROM functions ORDER BY file, start_line, name"
         ).fetchall()
         return [
             {
                 "id": row["id"],
                 "name": row["name"],
+                "qualname": row["qualname"] or row["name"],
                 "file": row["file"],
                 "component": row["component"],
                 "start_line": row["start_line"],
@@ -1023,6 +1449,8 @@ class GraphDB:
                 "header": row["header"],
                 "signature": row["signature"],
                 "is_static": bool(row["is_static"]),
+                "is_template": bool(row["is_template"]),
+                "language": row["language"] or language_for_path(row["file"]),
                 "params": [],
                 "body": "",
             }
@@ -1036,8 +1464,9 @@ class GraphDB:
     def resolve(self, query: str) -> dict[str, Any]:
         q = query.strip()
         functions = self.conn.execute(
-            "SELECT * FROM functions WHERE name = ? OR signature LIKE ? ORDER BY file, start_line LIMIT 50",
-            (q, f"%{q}%"),
+            "SELECT * FROM functions WHERE name = ? OR qualname = ? OR qualname LIKE ? OR signature LIKE ?"
+            " ORDER BY file, start_line LIMIT 50",
+            (q, q, f"%{q}%", f"%{q}%"),
         ).fetchall()
         files = self.conn.execute(
             "SELECT path, component, lines FROM files WHERE path LIKE ? ORDER BY path LIMIT 50",
