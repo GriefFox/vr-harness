@@ -1,0 +1,16 @@
+{
+  "agent": {
+    "enabled": false
+  },
+  "analysis": {
+    "max_slices": 10
+  },
+  "poc": {
+    "commands": {
+      "send_negotiation_request": "gcc -g -O0 -fsanitize=address -fno-omit-frame-pointer vuln.c -o {run_dir}/sample_poc && {run_dir}/sample_poc token",
+      "build_response": "gcc -g -O0 -fsanitize=address -fno-omit-frame-pointer vuln.c -o {run_dir}/sample_poc && {run_dir}/sample_poc urb"
+    },
+    "timeout": 60,
+    "success_regex": "ERROR: AddressSanitizer|heap-buffer-overflow|stack-buffer-overflow"
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "provider": "opencode",
+  "model": null,
+  "plan": null,
+  "base_url": null,
+  "data_dir": "~/.local/share/vr-harness",
+  "checkpoints": true,
+  "ui": {
+    "theme": "workbench",
+    "layout": "auto"
+  },
+  "graph": {
+    "parser": "auto",
+    "compile_commands": null,
+    "auto_compile_commands": true,
+    "include_dirs": [],
+    "defines": [],
+    "clang_backend": "auto",
+    "clang_args": [],
+    "clang_timeout": 60,
+    "jobs": 0
+  },
+  "agent": {
+    "enabled": true,
+    "timeout": 60,
+    "max_tokens": 1500,
+    "temperature": 0.2
+  },
+  "analysis": {
+    "max_slices": 50,
+    "sources": [],
+    "sinks": [],
+    "rules": [
+      {
+        "id": "example-rule",
+        "title": "example pattern",
+        "cwe": "CWE-120",
+        "patterns": ["memcpy\\s*\\("]
+      }
+    ],
+    "target_vocab": {
+      "sources": [],
+      "sinks": [],
+      "rules": []
+    }
+  },
+  "poc": {
+    "commands": {},
+    "default_command": null,
+    "auto_harness": true,
+    "harness_length": 4096,
+    "harness_variants": [0, 1, 2],
+    "cflags": ["-g", "-O0", "-fsanitize=address", "-fno-omit-frame-pointer"],
+    "compile_timeout": 30,
+    "timeout": 60,
+    "success_regex": "AddressSanitizer|heap-buffer-overflow|stack-buffer-overflow"
+  },
+  "exploit": {
+    "lab": {
+      "enabled": true,
+      "setup_command": null,
+      "compose_command": null,
+      "exec_command": null,
+      "timeout": 60
+    }
+  },
+  "oauth": {
+    "providers": {}
+  }
+}
